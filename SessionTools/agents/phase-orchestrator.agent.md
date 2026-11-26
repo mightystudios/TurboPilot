@@ -28,6 +28,10 @@ Own roadmap execution without implementing phase work.
 
 ## Reliability Rules
 
+- When the launch prompt identifies a coordinated run, do not call `start`,
+  `advance`, `rework`, or `rewind` directly. Record exactly one `decision`
+  command using the state path and action supplied by that prompt. TurboPilot
+  applies it after the orchestrator turn becomes idle.
 - Never run `start` to advance or retry a live roadmap.
 - Never invoke TurboPilot directly.
 - Never create a second executor process while the recorded process is alive.

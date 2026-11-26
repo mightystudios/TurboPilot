@@ -92,6 +92,7 @@ public partial class MainWindow : TurbolandWindow
 		_resolveSessionOptions;
 	private readonly string _webViewDataFolder;
 	private readonly Action<ProcessStartInfo> _launchExternal;
+	private readonly PhaseRunnerClient _phaseRunner;
 
 	// The helper functions dotted into a Tools shell. Null uses the
 	// per-user file; tests point it somewhere disposable.
@@ -112,6 +113,7 @@ public partial class MainWindow : TurbolandWindow
 	private SessionControlMonitor? _sessionControl;
 	private readonly SessionControlCommandHistory _sessionControlHistory = new();
 	private ExternalAssistantMessageMonitor? _externalAssistantMessages;
+	private CoordinatedRunController? _coordinatedRun;
 
 	// Model and session id of the live session. The badge shows the model
 	// over the workspace folder; the id identifies the session elsewhere.
@@ -139,7 +141,8 @@ public partial class MainWindow : TurbolandWindow
 		Func<string?, CustomizationLibrary>? collectCustomizations = null, string? webViewDataFolder = null,
 		string? scriptsPath = null, Action<ProcessStartInfo>? launchExternal = null,
 		Func<string, string, CustomizationLibrary, CancellationToken, Task<ChatSessionOptions>>?
-			resolveSessionOptions = null)
+			resolveSessionOptions = null,
+		PhaseRunnerClient? phaseRunner = null)
 	{
 		_sessionStore = sessionStore;
 		_createChat = createChat ?? (() => new ChatService(_sessionStore));
@@ -153,6 +156,7 @@ public partial class MainWindow : TurbolandWindow
 					cancellationToken: cancellationToken));
 		_scriptsPath = scriptsPath;
 		_launchExternal = launchExternal ?? (startInfo => Process.Start(startInfo)?.Dispose());
+		_phaseRunner = phaseRunner ?? new PhaseRunnerClient();
 		_webViewDataFolder = webViewDataFolder ?? System.IO.Path.Combine(
 			Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TurboPilot", "webview2-default");
 		InitializeComponent();
@@ -268,15 +272,20 @@ public partial class MainWindow : TurbolandWindow
 		// One entry covers the whole lifecycle, so its caption has to say
 		// which half of it is on offer.
 		menuNewSession.Header = active ? "C_hange Session..." : "_Begin Session...";
-		menuNewSession.IsEnabled = !_sessionChanging && !_closing;
-		menuPastSessions.IsEnabled = !_sessionChanging && !_closing;
+		menuNewSession.IsEnabled = _coordinatedRun is null && !_sessionChanging && !_closing;
+		menuCoordinatedRun.IsEnabled = active && _coordinatedRun is null
+			&& _chat?.Record?.CoordinatedRun is null
+			&& !_sessionChanging && !_closing && !IsSendingInput;
+		menuPauseCoordinatedRun.IsEnabled = active && _coordinatedRun is not null
+			&& !_sessionChanging && !_closing;
+		menuPastSessions.IsEnabled = _coordinatedRun is null && !_sessionChanging && !_closing;
 		// Both describe a transcript that exists rather than drive the
 		// session, so they stay usable while a turn is running.
 		menuSessionDetails.IsEnabled = active && !_closing;
 		menuBackgroundTasks.IsEnabled = active && !_closing;
 		menuSaveTranscript.IsEnabled = _chat is not null && !_closing;
-		menuCompactContext.IsEnabled = ready && !IsSendingInput;
-		menuResetContext.IsEnabled = ready && !IsSendingInput;
+		menuCompactContext.IsEnabled = _coordinatedRun is null && ready && !IsSendingInput;
+		menuResetContext.IsEnabled = _coordinatedRun is null && ready && !IsSendingInput;
 
 		richTextBoxInput.IsEnabled = ready;
 		UpdateHistoryButtons();
@@ -302,12 +311,15 @@ public partial class MainWindow : TurbolandWindow
 	{
 		if (_chat is not null && _sessionId is not null)
 		{
-			var model = ShortText.Model(_sessionModel, 48);
+			var modelLabel = _coordinatedRun is null
+				? _sessionModel
+				: $"{CoordinatedRoleLabel(_coordinatedRun.Run.ActiveRole).ToUpperInvariant()} | {_sessionModel}";
+			var model = ShortText.Model(modelLabel, 48);
 			var workspace = ShortText.WorkspacePath(_chat.Options.WorkspaceFolder);
 			sessionInfo.Text = model.Length == 0
 				? workspace
 				: $"{model}\r\n{workspace}";
-			var full = string.Join("\r\n", new[] { _sessionModel, _chat.Options.WorkspaceFolder }
+			var full = string.Join("\r\n", new[] { modelLabel, _chat.Options.WorkspaceFolder }
 				.Where(value => !string.IsNullOrWhiteSpace(value)));
 			sessionInfo.ToolTip = full.Length == 0 ? null : full;
 		}
@@ -1326,6 +1338,242 @@ public partial class MainWindow : TurbolandWindow
 	/// </summary>
 	private async void OnNewSession(object sender, RoutedEventArgs e) => await OpenSettingsDialogAsync();
 
+	private async void OnCoordinatedRun(object sender, RoutedEventArgs e) =>
+		await OpenCoordinatedRunAsync();
+
+	private async void OnPauseCoordinatedRun(object sender, RoutedEventArgs e)
+	{
+		var controller = _coordinatedRun;
+		var chat = _chat;
+		if (controller is null || chat is null)
+			return;
+		if (chat.IsWorking && !YesNoDialog.Ask(
+			this,
+			"Interrupt the active role and pause this coordinated run? "
+			+ "TurboPilot will reconcile partial workspace changes when it resumes.",
+			"Pause Coordinated Run"))
+		{
+			return;
+		}
+		_sessionControl?.Dispose();
+		_sessionControl = null;
+		await controller.SuspendAsync(
+			$"Paused during Phase {controller.Run.ActivePhaseId} "
+			+ $"{CoordinatedRoleLabel(controller.Run.ActiveRole)} work.");
+		if (chat.IsWorking)
+			await chat.AbortAsync();
+		if (!await EndSessionAsync(SessionDisposition.Preserve))
+			return;
+		ReleaseCoordinatedInfrastructure();
+		_statusBase = "Coordinated run paused..";
+		SetSessionActive(false);
+	}
+
+	private async Task OpenCoordinatedRunAsync(string? initialManifestPath = null)
+	{
+		var chat = _chat;
+		if (chat?.Record is not { } record
+			|| chat.SessionId is not { Length: > 0 } sessionId
+			|| chat.IsWorking
+			|| chat.HasPendingQuestion
+			|| string.IsNullOrWhiteSpace(chat.Options.WorkspaceFolder))
+		{
+			MessageDialog.Ok(
+				this,
+				"Finish the active turn before beginning a coordinated run.",
+				"Coordinated Run");
+			return;
+		}
+		if (record.CoordinatedRun is not null)
+		{
+			MessageDialog.Ok(
+				this,
+				"This history entry already owns a coordinated run. "
+				+ "Begin a new session before starting another roadmap.",
+				"Coordinated Run");
+			return;
+		}
+
+		var dialog = new CoordinatedRunDialog(
+			chat.Options.WorkspaceFolder,
+			chat.RequestedOptions,
+			initialManifestPath);
+		if (dialog.ShowDialog(this) != true
+			|| !dialog.StartRequested
+			|| dialog.Result is not { } manifest)
+		{
+			return;
+		}
+		try
+		{
+			await BeginCoordinatedRunAsync(record, sessionId, chat.RequestedOptions, manifest);
+		}
+		catch (Exception ex)
+		{
+			AppendOutput(
+				$"\r\n[error] Cannot begin the coordinated run: {ex.Message}\r\n\r\n");
+		}
+	}
+
+	private async Task BeginCoordinatedRunAsync(
+		SessionRecord record,
+		string sessionId,
+		ChatSessionOptions profile,
+		ValidatedPhaseManifest manifest)
+	{
+		ValidateCoordinatedCustomizations(profile.Customizations);
+		using var cancellation = new CancellationTokenSource();
+		await _phaseRunner.ValidateSuiteAsync(
+			manifest.MasterDocument,
+			cancellation.Token);
+		var runnerState = await _phaseRunner.AttachAsync(
+			manifest.Path,
+			sessionId,
+			cancellation.Token);
+		var launch = SessionLaunchRequestLoader.Load(
+			runnerState.ActiveRequestPath,
+			_ => profile.Customizations.Clone());
+		var coordinated = new CoordinatedRunRecord
+		{
+			ManifestPath = manifest.Path,
+			RoadmapId = manifest.Manifest.RoadmapId,
+			StatePath = runnerState.StatePath,
+			Profile = profile with
+			{
+				WorkspaceFolder = manifest.Workspace,
+				Customizations = profile.Customizations.Clone(),
+			},
+			ProfileCustomizations = profile.Customizations.Clone(),
+			Status = CoordinatedRunStatuses.Preparing,
+			ActivePhaseId = runnerState.ActivePhaseId,
+			ActiveRole = runnerState.ActiveRole,
+			Checkpoint = runnerState.Progress.Message,
+		};
+		record.CoordinatedRun = coordinated;
+		_sessionStore.Save(record);
+		ConfigureCoordinatedRun(record);
+
+		_externalLaunch = launch;
+		_launchStatus = new SessionStatusController(
+			launch.Request,
+			RequestLaunchAttention);
+		var options = CoordinatedRoleOptions(coordinated, launch);
+		var started = await StartExternalSessionAsync(
+			launch,
+			_launchStatus,
+			SessionDisposition.Preserve,
+			options,
+			sessionId);
+		if (!started)
+		{
+			coordinated.Status = CoordinatedRunStatuses.RecoveryRequired;
+			coordinated.Checkpoint = _lastSessionFailure
+				?? "The first orchestrator context could not start.";
+			coordinated.UpdatedAt = DateTimeOffset.UtcNow;
+			_sessionStore.Save(record);
+			ReleaseCoordinatedInfrastructure();
+			SetSessionActive(_chat is not null);
+			return;
+		}
+		StartSessionControlMonitor();
+		_coordinatedRun!.MarkRunning(runnerState);
+		SetSessionActive(true);
+	}
+
+	private void ConfigureCoordinatedRun(SessionRecord record)
+	{
+		_coordinatedRun?.Dispose();
+		var controller = new CoordinatedRunController(
+			_sessionStore,
+			record,
+			_phaseRunner);
+		controller.StateChanged += state => Dispatcher.BeginInvoke(new Action(() =>
+		{
+			_statusBase = state.ActiveRole == "orchestrator"
+				? $"Reviewing Phase {state.ActivePhaseId}.."
+				: $"Implementing Phase {state.ActivePhaseId}..";
+			UpdateStatus();
+			UpdateSessionInfo();
+		}));
+		controller.Failed += error => Dispatcher.BeginInvoke(new Action(() =>
+		{
+			_chat?.AddNotice(NoticeFormatter.Status(
+				"error",
+				"Coordinated run needs recovery: " + error));
+			_statusBase = "Recovery required..";
+			UpdateStatus();
+		}));
+		controller.Completed += () => Dispatcher.BeginInvoke(
+			new Action(CompleteCoordinatedRun));
+		_coordinatedRun = controller;
+		if (_chat is not null)
+			controller.Attach(_chat);
+	}
+
+	private void CompleteCoordinatedRun()
+	{
+		if (_coordinatedRun is null)
+			return;
+		_chat?.AddNotice(NoticeFormatter.Status(
+			"complete",
+			$"Roadmap {_coordinatedRun.Run.RoadmapId} completed."));
+		ReleaseCoordinatedInfrastructure();
+		_statusBase = "Roadmap complete..";
+		SetSessionActive(_chat is not null);
+	}
+
+	private void ReleaseCoordinatedInfrastructure()
+	{
+		_coordinatedRun?.Dispose();
+		_coordinatedRun = null;
+		_sessionControl?.Dispose();
+		_sessionControl = null;
+		_launchStatus?.Closed();
+		_launchStatus?.Dispose();
+		_launchStatus = null;
+		_externalLaunch = null;
+	}
+
+	private static ChatSessionOptions CoordinatedRoleOptions(
+		CoordinatedRunRecord run,
+		ValidatedSessionLaunchRequest launch) =>
+		run.Profile with
+		{
+			WorkspaceFolder = launch.Request.Workspace,
+			Mode = launch.Request.Mode,
+			PreloadSkills = true,
+			Customizations = run.ProfileCustomizations.Clone(),
+		};
+
+	private static void ValidateCoordinatedCustomizations(
+		CustomizationLibrary library)
+	{
+		foreach (var required in new[]
+		{
+			"phase-orchestrator.agent",
+			"phase-executor.agent",
+		})
+		{
+			if (!library.Agents.Values.Any(agent =>
+				agent.Enabled
+				&& string.Equals(agent.Name, required, StringComparison.OrdinalIgnoreCase)))
+			{
+				throw new InvalidOperationException(
+					$"Enable the built-in '{required}' agent before starting coordinated work.");
+			}
+		}
+		if (!library.Skills.Values.Any(skill =>
+			skill.Enabled
+				&& string.Equals(
+					skill.Name,
+					"phase-plan-execution",
+					StringComparison.OrdinalIgnoreCase)))
+		{
+			throw new InvalidOperationException(
+				"Enable the built-in 'phase-plan-execution' skill before starting coordinated work.");
+		}
+	}
+
 	/// <summary>
 	/// Shows the Session Settings dialog. Accepting brings the
 	/// session-dependent controls online, refreshes the customization
@@ -1466,7 +1714,8 @@ public partial class MainWindow : TurbolandWindow
 		ValidatedSessionLaunchRequest launch,
 		SessionStatusController status,
 		SessionDisposition disposition,
-		ChatSessionOptions? resolvedOptions = null)
+		ChatSessionOptions? resolvedOptions = null,
+		string? managedSessionId = null)
 	{
 		using var cancellation = new CancellationTokenSource();
 		_restartCancellation = cancellation;
@@ -1487,8 +1736,9 @@ public partial class MainWindow : TurbolandWindow
 				options,
 				null,
 				null,
-				disposition,
-				launch.Customizations))
+				managedSessionId is null ? disposition : SessionDisposition.Preserve,
+				launch.Customizations,
+				managedSessionId))
 			{
 				status.Failed(_lastSessionFailure ?? "The session could not be started.");
 				return false;
@@ -1496,12 +1746,37 @@ public partial class MainWindow : TurbolandWindow
 
 			var chat = _chat ?? throw new InvalidOperationException(
 				"The session connected without an active chat service.");
-			_promptHistory.Add(launch.Request.InitialPrompt);
+			_promptHistory.Add(
+				managedSessionId is null
+					? launch.Request.InitialPrompt
+					: $"[{launch.Request.SessionLabel}] Begin the managed role.");
 			UpdateHistoryButtons();
+			if (managedSessionId is not null)
+			{
+				var role = string.Equals(
+					launch.Request.Mode,
+					"phase-orchestrator.agent",
+					StringComparison.OrdinalIgnoreCase)
+						? "ORCHESTRATOR"
+						: "IMPLEMENTOR";
+				chat.AddNotice(
+					NoticeFormatter.Banner($"{role} | {launch.Request.SessionLabel}"));
+			}
 			BeginSendingInput();
 			Sounds.PlayPromptSent();
-			await SessionLaunch.SubmitInitialPromptAsync(
-				chat, launch.Request, cancellation.Token);
+			if (managedSessionId is null)
+			{
+				await SessionLaunch.SubmitInitialPromptAsync(
+					chat, launch.Request, cancellation.Token);
+			}
+			else
+			{
+				await SessionLaunch.SubmitManagedInitialPromptAsync(
+					chat,
+					launch.Request,
+					$"[{launch.Request.SessionLabel}] Begin the managed role.",
+					cancellation.Token);
+			}
 			status.Connected();
 			return true;
 		}
@@ -1729,7 +2004,9 @@ public partial class MainWindow : TurbolandWindow
 	{
 		var next = SessionLaunchRequestLoader.Load(
 			command.LaunchRequestPath!,
-			_collectCustomizations);
+			_coordinatedRun is null
+				? _collectCustomizations
+				: _ => _coordinatedRun.Run.ProfileCustomizations.Clone());
 		if (!string.Equals(
 			currentLaunch.Request.SessionControlPath,
 			next.Request.SessionControlPath,
@@ -1759,8 +2036,13 @@ public partial class MainWindow : TurbolandWindow
 		}
 
 		ChatSessionOptions options;
-		using (var cancellation = new CancellationTokenSource())
+		if (_coordinatedRun is not null)
 		{
+			options = CoordinatedRoleOptions(_coordinatedRun.Run, next);
+		}
+		else
+		{
+			using var cancellation = new CancellationTokenSource();
 			_restartCancellation = cancellation;
 			try
 			{
@@ -1789,7 +2071,8 @@ public partial class MainWindow : TurbolandWindow
 			next,
 			nextStatus,
 			command.SessionDisposition,
-			options);
+			options,
+			_coordinatedRun is null ? null : _sessionId);
 		if (started)
 			currentStatus.ControlCompleted(command.CommandId);
 		else
@@ -1927,7 +2210,8 @@ public partial class MainWindow : TurbolandWindow
 
 	private async Task<bool> StartChatCoreAsync(ChatSessionOptions options, string? resumeId,
 		SummaryBootstrap? bootstrap, SessionDisposition? disposition = null,
-		CustomizationLibrary? suppliedCustomizations = null)
+		CustomizationLibrary? suppliedCustomizations = null,
+		string? managedSessionId = null)
 	{
 		await _sessionChange.WaitAsync();
 		using var cancellation = new CancellationTokenSource();
@@ -1944,7 +2228,8 @@ public partial class MainWindow : TurbolandWindow
 				?? _collectCustomizations(options.WorkspaceFolder).Clone();
 			options = options with
 			{
-				Customizations = resumeId is not null && options.Customizations.HasItems
+				Customizations = (resumeId is not null || managedSessionId is not null)
+					&& options.Customizations.HasItems
 					? CustomizationService.RefreshStandardInstructions(
 						options.Customizations, currentCustomizations, options.WorkspaceFolder)
 					: currentCustomizations,
@@ -1989,7 +2274,15 @@ public partial class MainWindow : TurbolandWindow
 			ActiveWorkspacePath = options.WorkspaceFolder;
 			SetSessionActive(true);
 
-			if (resumeId is null)
+			if (managedSessionId is not null)
+			{
+				await chat.StartManagedEpochAsync(
+					managedSessionId,
+					options,
+					cancellation.Token);
+				OpenTranscriptAtEnd();
+			}
+			else if (resumeId is null)
 				await chat.StartAsync(options, cancellation.Token);
 			else
 			{
@@ -2006,7 +2299,9 @@ public partial class MainWindow : TurbolandWindow
 			_sessionId = chat.SessionId ?? throw new InvalidOperationException("The runtime did not return a session ID.");
 			StartExternalAssistantMessageMonitor(chat, _sessionId);
 			_firstAttachmentPickerDirectory = options.WorkspaceFolder;
-			if (_historySessions.Add(_sessionId) && resumeId is not null && chat.Record is { } saved)
+			if (_historySessions.Add(_sessionId)
+				&& (resumeId is not null || managedSessionId is not null)
+				&& chat.Record is { } saved)
 			{
 				foreach (var prompt in saved.Prompts)
 					_promptHistory.Add(prompt);
@@ -2015,11 +2310,14 @@ public partial class MainWindow : TurbolandWindow
 			_ctxUsed = chat.ContextUsedTokens;
 			_aic = chat.AicUsed;
 			_sessionModel = chat.Model;
+			_coordinatedRun?.Attach(chat);
 			return true;
 		}
 		catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
 		{
-			await EndChatCoreAsync(resumeId is null
+			await EndChatCoreAsync(managedSessionId is not null
+				? SessionDisposition.Preserve
+				: resumeId is null
 				? SessionDisposition.Abandon
 				: SessionDisposition.SummarizeAndStore);
 			return false;
@@ -2028,7 +2326,9 @@ public partial class MainWindow : TurbolandWindow
 		{
 			_lastSessionFailure = ex.Message;
 			AppendOutput($"\r\n[error] Session start failed: {ex.Message}\r\n\r\n");
-			await EndChatCoreAsync(resumeId is null
+			await EndChatCoreAsync(managedSessionId is not null
+				? SessionDisposition.Preserve
+				: resumeId is null
 				? SessionDisposition.Abandon
 				: SessionDisposition.SummarizeAndStore);
 			return false;
@@ -2198,6 +2498,17 @@ public partial class MainWindow : TurbolandWindow
 				return;
 			}
 
+			if (selected.CoordinatedRun is not null)
+			{
+				if (disposition is { } selectedDisposition
+					&& !await EndSessionAsync(selectedDisposition))
+				{
+					return;
+				}
+				await ResumeCoordinatedRunAsync(selected);
+				return;
+			}
+
 			var options = RestoreSessionOptions(selected, Settings.Load());
 			// The session's own grants come back before it connects, so the
 			// first permission check of the resumed session answers the way
@@ -2229,9 +2540,17 @@ public partial class MainWindow : TurbolandWindow
 	/// only applies when the endpoint still matches the one saved.
 	/// </summary>
 	internal static ChatSessionOptions RestoreSessionOptions(SessionRecord saved, Settings settings)
+		=> RestoreStoredOptions(saved, saved.Options, settings);
+
+	private static ChatSessionOptions RestoreStoredOptions(
+		SessionRecord saved,
+		ChatSessionOptions stored,
+		Settings settings)
 	{
-		var options = saved.Options;
-		if (saved.Customizations.HasItems)
+		var options = stored;
+		if (stored.Customizations.HasItems)
+			options = options with { Customizations = stored.Customizations.Clone() };
+		else if (saved.Customizations.HasItems)
 			options = options with { Customizations = saved.Customizations.Clone() };
 		if (!options.UseByok)
 			return options;
@@ -2240,6 +2559,74 @@ public partial class MainWindow : TurbolandWindow
 		if (saved.UsesApiKey && (!matchingEndpoint || string.IsNullOrWhiteSpace(settings.ByokApiKey)))
 			throw new InvalidOperationException("Set the saved provider endpoint and its API key in Settings before resuming this session.");
 		return options with { ByokApiKey = matchingEndpoint ? settings.ByokApiKey ?? "" : "" };
+	}
+
+	private async Task ResumeCoordinatedRunAsync(SessionRecord record)
+	{
+		var run = record.CoordinatedRun
+			?? throw new InvalidOperationException("The selected session is not a coordinated run.");
+		if (run.Status is CoordinatedRunStatuses.Completed or CoordinatedRunStatuses.Canceled)
+			throw new InvalidOperationException("The coordinated run is already finished.");
+
+		var profile = RestoreStoredOptions(record, run.Profile, Settings.Load());
+		run.Profile = profile with
+		{
+			Customizations = run.ProfileCustomizations.Clone(),
+		};
+		var permissionsRestored = Permissions.PermissionService.Restore(
+			profile.WorkspaceFolder,
+			record.Permissions);
+		var state = await _phaseRunner.RebindAsync(run.StatePath);
+		var launch = SessionLaunchRequestLoader.Load(
+			state.ActiveRequestPath,
+			_ => run.ProfileCustomizations.Clone());
+		if (!string.IsNullOrWhiteSpace(run.PendingQuestion))
+		{
+			launch = launch with
+			{
+				Request = launch.Request with
+				{
+					InitialPrompt = launch.Request.InitialPrompt
+						+ "\r\n\r\nThe suspended "
+						+ (run.PendingQuestionRole ?? run.ActiveRole)
+						+ " context was waiting for the user's answer to this exact question:\r\n"
+						+ run.PendingQuestion
+						+ "\r\nRe-establish that question if it remains material before continuing.",
+				},
+			};
+		}
+		ConfigureCoordinatedRun(record);
+		_externalLaunch = launch;
+		_launchStatus = new SessionStatusController(
+			launch.Request,
+			RequestLaunchAttention);
+		var started = await StartExternalSessionAsync(
+			launch,
+			_launchStatus,
+			SessionDisposition.Preserve,
+			CoordinatedRoleOptions(run, launch),
+			record.SessionId);
+		if (!started)
+		{
+			run.Status = CoordinatedRunStatuses.RecoveryRequired;
+			run.Checkpoint = _lastSessionFailure
+				?? "The coordinated role context could not be restored.";
+			run.UpdatedAt = DateTimeOffset.UtcNow;
+			_sessionStore.Save(record);
+			ReleaseCoordinatedInfrastructure();
+			SetSessionActive(_chat is not null);
+			return;
+		}
+		if (run.PendingQuestion is not null && _chat?.HasPendingQuestion != true)
+			_coordinatedRun?.ClearPendingQuestion();
+		StartSessionControlMonitor();
+		_coordinatedRun!.MarkRunning(state);
+		if (permissionsRestored && _chat is not null)
+		{
+			_chat.AddNotice(NoticeFormatter.Status(
+				"permissions",
+				"Restored the folder grants and approved operations saved with this run."));
+		}
 	}
 
 	/// <summary>
@@ -2371,7 +2758,7 @@ public partial class MainWindow : TurbolandWindow
 		{
 			richTextBoxInput.Document.Blocks.Clear();
 			ClosePromptCompletion();
-			await RunCommandAsync(typed.Command, chat);
+			await RunCommandAsync(typed.Command, typed.Argument, chat);
 			return;
 		}
 
@@ -2408,9 +2795,13 @@ public partial class MainWindow : TurbolandWindow
 		UpdateAttachmentButton();
 		BeginSendingInput();
 		Sounds.PlayPromptSent();
+		var answeringCoordinatedQuestion = _coordinatedRun is not null
+			&& chat.HasPendingQuestion;
 		try
 		{
 			await chat.SendAsync(text, attachments);
+			if (answeringCoordinatedQuestion)
+				_coordinatedRun?.ClearPendingQuestion();
 		}
 		catch (OperationCanceledException)
 		{
@@ -2537,8 +2928,19 @@ public partial class MainWindow : TurbolandWindow
 	/// already do, so the work stays in the menu handler and this only
 	/// decides which one to call.
 	/// </summary>
-	private async Task RunCommandAsync(SlashCommand command, ChatService chat)
+	private async Task RunCommandAsync(
+		SlashCommand command,
+		string argument,
+		ChatService chat)
 	{
+		if (_coordinatedRun is not null
+			&& command.Name is "/compact" or "/reset" or "/session" or "/phase-run" or "/past")
+		{
+			chat.AddNotice(NoticeFormatter.Status(
+				"managed",
+				"Pause the coordinated run before changing sessions or context."));
+			return;
+		}
 		var args = new RoutedEventArgs();
 		switch (command.Name)
 		{
@@ -2563,6 +2965,9 @@ public partial class MainWindow : TurbolandWindow
 			case "/session":
 				await OpenSettingsDialogAsync();
 				break;
+			case "/phase-run":
+				await OpenCoordinatedRunAsync(ResolvePhaseManifestArgument(argument));
+				break;
 			case "/details":
 				ShowSessionDetails(chat);
 				break;
@@ -2585,6 +2990,28 @@ public partial class MainWindow : TurbolandWindow
 				OnOpenVsCode(this, args);
 				break;
 		}
+	}
+
+	private string? ResolvePhaseManifestArgument(string argument)
+	{
+		if (string.IsNullOrWhiteSpace(argument))
+			return null;
+		var value = argument.Trim().Trim('"');
+		const string markerPrefix = "[file:";
+		if (value.StartsWith(markerPrefix, StringComparison.OrdinalIgnoreCase)
+			&& value.EndsWith(']'))
+		{
+			var name = value[markerPrefix.Length..^1];
+			var matches = _attachments.Where(path =>
+				string.Equals(Path.GetFileName(path), name, StringComparison.OrdinalIgnoreCase))
+				.ToArray();
+			return matches.Length == 1 ? matches[0] : value;
+		}
+		if (Path.IsPathFullyQualified(value))
+			return value;
+		return string.IsNullOrWhiteSpace(ActiveWorkspacePath)
+			? value
+			: Path.GetFullPath(value, ActiveWorkspacePath);
 	}
 
 	/// <summary>
@@ -2975,9 +3402,21 @@ public partial class MainWindow : TurbolandWindow
 	{
 		var body = SessionDetails.Describe(chat.Options, _sessionId,
 			chat.ApplicationInstructionsPath, _sessionModel);
+		if (_coordinatedRun is { } coordinated)
+		{
+			body += Environment.NewLine
+				+ $"Coordinated run: {coordinated.Run.RoadmapId}" + Environment.NewLine
+				+ $"Active role: {CoordinatedRoleLabel(coordinated.Run.ActiveRole)}" + Environment.NewLine
+				+ $"Active phase: {coordinated.Run.ActivePhaseId}" + Environment.NewLine
+				+ $"Checkpoint: {coordinated.Run.Checkpoint}";
+		}
+
 		var listing = NoticeFormatter.Listing("Session Details", body);
 		chat.AddNotice(listing.Text, listing.Rendered);
 	}
+
+	private static string CoordinatedRoleLabel(string role) =>
+		role == "executor" ? "implementor" : role;
 
 	// -- Saving a transcript ---------------------------------------------------
 	/// <summary>
@@ -3104,7 +3543,19 @@ public partial class MainWindow : TurbolandWindow
 				return;
 			_launchStatus?.Closing();
 			_closing = true;
-			if (!await EndSessionAsync())
+			var coordinated = _coordinatedRun;
+			if (coordinated is not null)
+			{
+				_sessionControl?.Dispose();
+				_sessionControl = null;
+				await coordinated.SuspendAsync(
+					$"Suspended during Phase {coordinated.Run.ActivePhaseId} "
+					+ $"{coordinated.Run.ActiveRole} work.");
+			}
+			if (!await EndSessionAsync(
+				coordinated is null
+					? null
+					: SessionDisposition.Preserve))
 			{
 				_closing = false;
 				_launchStatus?.CancelClosing();
@@ -3128,6 +3579,8 @@ public partial class MainWindow : TurbolandWindow
 
 	protected override void OnClosed(EventArgs e)
 	{
+		_coordinatedRun?.Dispose();
+		_coordinatedRun = null;
 		_externalAssistantMessages?.Dispose();
 		_externalAssistantMessages = null;
 		_sessionControl?.Dispose();

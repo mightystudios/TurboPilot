@@ -13,6 +13,8 @@
   "supportsExternalAssistantMessages": true,
   "externalAssistantMessageTransport": "json-file",
   "externalAssistantMessageContractVersion": "1.0",
+  "supportsCoordinatedRuns": true,
+  "coordinatedRunContractVersion": "1.0",
   "controlActions": [
     "continue",
     "replace",

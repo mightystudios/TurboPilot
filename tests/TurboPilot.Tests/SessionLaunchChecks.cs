@@ -432,6 +432,9 @@ internal static class SessionLaunchChecks
 			&& root.GetProperty("externalAssistantMessageContractVersion").GetString()
 				== ExternalAssistantMessageMonitor.CurrentContractVersion,
 			"Advertise the external assistant message relay contract");
+		Check.True(root.GetProperty("supportsCoordinatedRuns").GetBoolean()
+			&& root.GetProperty("coordinatedRunContractVersion").GetString() == "1.0",
+			"Advertise coordinated-run support.");
 		var actions = root.GetProperty("controlActions").EnumerateArray()
 			.Select(item => item.GetString()).ToHashSet(StringComparer.Ordinal);
 		Check.True(actions.SetEquals(new[]
@@ -476,6 +479,7 @@ internal static class SessionLaunchChecks
 			@"src\TurboPilotPhaseRunner\phase-runner.py",
 			@"src\mighty_ai_tools\phase_runner.py",
 			@"contracts\phase-manifest.schema.json",
+			@"contracts\orchestrator-decision.schema.json",
 		];
 		Check.True(required.All(relative => File.Exists(Path.Combine(root, relative))),
 			"Copy every required SessionTools runtime file beside the executable.");

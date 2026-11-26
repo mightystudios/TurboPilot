@@ -734,6 +734,7 @@ internal static class UiChecks
 			CheckSettingsCaptions(workspace);
 			CheckReasoningEffortDefaults(workspace);
 			CheckFusionTierControls(workspace);
+			CheckByokEndpointComposition(workspace);
 			CheckShellAuthenticationDialog();
 			CheckPastSessionsLayout(window);
 			CheckPastSessionsDelete(application, window, workspace);
@@ -2513,6 +2514,86 @@ internal static class UiChecks
 			selected = (ChatSessionOptions)Invoke(dialog, "BuildOptions", workspace.Workspace)!;
 			Check.Equal("", selected.FusionTier, "Do not send a Fusion tier for another model.");
 			Console.WriteLine("PASS Fusion tier controls follow the selected model");
+		}
+		finally
+		{
+			dialog.Close();
+		}
+	}
+
+	private static void CheckByokEndpointComposition(TestWorkspace workspace)
+	{
+		var dialog = new SettingsDialog(workspace.Workspace, null);
+		try
+		{
+			// Select BYOK before touching the fields: switching service
+			// repopulates them from the saved settings.
+			Control<RadioButton>(dialog, "radioByok").IsChecked = true;
+			var host = Control<TextBox>(dialog, "textBoxHost");
+			var port = Control<TextBox>(dialog, "textBoxPort");
+			var path = Control<TextBox>(dialog, "textBoxPath");
+
+			string? Build(string hostText, string portText, string pathText)
+			{
+				host.Text = hostText;
+				port.Text = portText;
+				path.Text = pathText;
+				var arguments = new object?[] { null, null };
+				var built = (bool)Invoke(dialog, "TryBuildEndpoint", arguments)!;
+				return built ? (string)arguments[0]! : null;
+			}
+
+			Check.Equal("http://10.0.0.234:13305/api/v1", Build("10.0.0.234", "13305", "/api/v1"),
+				"Compose host, port, and API path into the endpoint.");
+			Check.Equal("http://10.0.0.234/v1", Build("10.0.0.234", "", "/v1"),
+				"An empty port leaves the URL without one.");
+			Check.Equal("https://service.example.com", Build("https://service.example.com", "", ""),
+				"An empty port and API path use the URL exactly as given.");
+			Check.Equal("https://service.example.com/openai/v1", Build("https://service.example.com/openai/v1", "", ""),
+				"A URL pasted into the host field keeps its API path.");
+			Check.Equal("http://example.com/api/v2", Build("example.com/pasted", "", "api/v2"),
+				"An explicit API path wins over one pasted with the host.");
+			Check.Equal("http://example.com:8080/v1", Build("example.com:8080", "", "/v1"),
+				"A port embedded with the host still applies.");
+			Check.Equal(null, Build("10.0.0.234", "not-a-port", "/v1"),
+				"A non-numeric port is still rejected.");
+			Check.Equal(null, Build("", "", ""),
+				"A host is still required.");
+
+			var split = typeof(SettingsDialog).GetMethod("SplitEndpoint", BindingFlags.Static | BindingFlags.NonPublic)!;
+			(string Host, string Port, string Path) Split(string endpoint)
+			{
+				var arguments = new object?[] { endpoint, null, null, null };
+				split.Invoke(null, arguments);
+				return ((string)arguments[1]!, (string)arguments[2]!, (string)arguments[3]!);
+			}
+
+			Check.Equal(("10.0.0.234", "13305", "/api/v1"), Split("http://10.0.0.234:13305/api/v1"),
+				"Split a full endpoint back into its fields.");
+			Check.Equal(("https://service.example.com", "", ""), Split("https://service.example.com"),
+				"A verbatim URL splits into blank port and path fields.");
+			Check.Equal(("", "", "/v1"), Split(""),
+				"A missing endpoint keeps the local-server defaults.");
+
+			foreach (var verbatim in new[]
+			{
+				"https://service.example.com",
+				"https://service.example.com/openai/v1",
+				"http://10.0.0.234",
+				"http://10.0.0.234:13305/api/v1",
+			})
+			{
+				var parts = Split(verbatim);
+				Check.Equal(verbatim, Build(parts.Host, parts.Port, parts.Path),
+					$"Rebuild '{verbatim}' from its split fields.");
+			}
+
+			host.Text = "";
+			Invoke(dialog, "UpdateEndpointPreview");
+			Check.Equal("Enter a host name or IP address to query the server.",
+				Control<TextBlock>(dialog, "textEndpointPreview").Text,
+				"Ask only for a host when no server is entered.");
+			Console.WriteLine("PASS BYOK endpoint composition allows an omitted port and path");
 		}
 		finally
 		{

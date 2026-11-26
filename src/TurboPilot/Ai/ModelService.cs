@@ -1,4 +1,5 @@
 using System.Net.Http;
+using System.Globalization;
 using System.Text.Json;
 using GitHub.Copilot;
 
@@ -40,17 +41,23 @@ public sealed class AvailableModel
 
 	public string? DefaultReasoningEffort { get; init; }
 
+	/// <summary>Estimated USD cost for the fixed prompt/completion sample, when reported by the provider.</summary>
+	public decimal? EstimatedCostUsd { get; init; }
+
 	public AvailableContextTier? LargestContextTier => ContextTiers
 		.OrderByDescending(tier => tier.ContextWindowTokens)
 		.ThenByDescending(tier => tier.Id == AvailableContextTier.LongContextId)
 		.FirstOrDefault();
 
-	/// <summary>Combo label containing only model identity; context is selected separately.</summary>
+	/// <summary>Combo label containing model identity and, when available, estimated cost.</summary>
 	public string DisplayLabel
 	{
 		get
 		{
-			return string.IsNullOrWhiteSpace(Name) || Name == Id ? Id : $"{Name} ({Id})";
+			var identity = string.IsNullOrWhiteSpace(Name) || Name == Id ? Id : $"{Name} ({Id})";
+			return EstimatedCostUsd is { } cost
+				? $"{identity}  (${cost.ToString("0.00", CultureInfo.InvariantCulture)})"
+				: identity;
 		}
 	}
 
@@ -148,34 +155,56 @@ public static class ModelService
 	}
 
 	/// <summary>
-	/// Queries an OpenAI-compatible service's GET {baseUrl}/models route and
-	/// parses the advertised models. The Authorization header is sent only
-	/// when an API key is supplied; local servers usually need none.
+	/// Queries an OpenAI-compatible service's models route and parses the
+	/// advertised models. NanoGPT keeps the default /models response
+	/// minimal for OpenAI compatibility and reports context windows only
+	/// when asked with detailed=true, so the detailed variant is requested
+	/// first; other servers ignore the unknown parameter, and an HTTP
+	/// failure or an empty catalog falls back to the plain route. The
+	/// Authorization header is sent only when an API key is supplied;
+	/// local servers usually need none.
 	/// </summary>
 	public static async Task<IReadOnlyList<AvailableModel>> QueryOpenAiCompatibleAsync(
 		string baseUrl, string? apiKey, CancellationToken cancellationToken = default)
 	{
 		var url = baseUrl.TrimEnd('/') + "/models";
+
+		List<AvailableModel> models;
+		try
+		{
+			models = ParseOpenAiModels(await GetModelsAsync(url + "?detailed=true", apiKey, cancellationToken));
+		}
+		catch (HttpRequestException)
+		{
+			models = [];
+		}
+		if (models.Count == 0)
+			models = ParseOpenAiModels(await GetModelsAsync(url, apiKey, cancellationToken));
+
+		models.Sort((a, b) => string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase));
+		return models;
+	}
+
+	private static async Task<string> GetModelsAsync(string url, string? apiKey, CancellationToken cancellationToken)
+	{
 		using var request = new HttpRequestMessage(HttpMethod.Get, url);
 		if (!string.IsNullOrWhiteSpace(apiKey))
 			request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + apiKey.Trim());
 
 		using var response = await Http.SendAsync(request, cancellationToken);
 		response.EnsureSuccessStatusCode();
-		var json = await response.Content.ReadAsStringAsync(cancellationToken);
-
-		var models = ParseOpenAiModels(json);
-		models.Sort((a, b) => string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase));
-		return models;
+		return await response.Content.ReadAsStringAsync(cancellationToken);
 	}
 
 	/// <summary>
 	/// Parses an OpenAI /models response body into id plus optional context
 	/// window. Tolerates the field names used by the common local servers:
-	/// Lemonade reports max_context_window, vLLM max_model_len, and
-	/// llama.cpp nests the training context under meta.n_ctx_train.
-	/// Reasoning effort is not advertised by these endpoints, so models
-	/// from this path never claim to support it.
+	/// Lemonade reports max_context_window, vLLM max_model_len, NanoGPT
+	/// context_length (returned only with ?detailed=true), and llama.cpp
+	/// nests the training context under meta.n_ctx_train. Entries explicitly
+	/// marked available:false are paused and skipped. Reasoning effort is
+	/// not advertised by these endpoints, so models from this path never
+	/// claim to support it.
 	/// </summary>
 	private static List<AvailableModel> ParseOpenAiModels(string json)
 	{
@@ -193,12 +222,19 @@ public static class ModelService
 			{
 				if (item.ValueKind != JsonValueKind.Object) continue;
 
+				// A paused entry (NanoGPT marks them available:false) is
+				// not a model to offer.
+				if (item.TryGetProperty("available", out var available)
+					&& available.ValueKind == JsonValueKind.False)
+					continue;
+
 				var id = item.TryGetProperty("id", out var idEl) ? idEl.GetString()
 					: item.TryGetProperty("name", out var nameEl) ? nameEl.GetString()
 					: null;
 				if (string.IsNullOrWhiteSpace(id)) continue;
 
 				var ctx = ReadContextField(item);
+				var estimatedCostUsd = ReadEstimatedCostUsd(item);
 
 				// llama.cpp nests the model's training context under "meta".
 				if (ctx <= 0
@@ -214,6 +250,7 @@ public static class ModelService
 					Name = id,
 					ContextWindowTokens = ctx,
 					ContextTiers = BuildContextTiers(ctx),
+					EstimatedCostUsd = estimatedCostUsd,
 				});
 			}
 		}
@@ -314,5 +351,23 @@ public static class ModelService
 			}
 		}
 		return 0;
+	}
+
+	/// <summary>
+	/// Estimates the cost of a 50,000-token prompt and 150-token completion
+	/// using NanoGPT's per-million-token pricing fields.
+	/// </summary>
+	private static decimal? ReadEstimatedCostUsd(JsonElement model)
+	{
+		if (!model.TryGetProperty("pricing", out var pricing)
+			|| pricing.ValueKind != JsonValueKind.Object
+			|| !pricing.TryGetProperty("prompt", out var prompt)
+			|| !prompt.TryGetDecimal(out var promptRate)
+			|| !pricing.TryGetProperty("completion", out var completion)
+			|| !completion.TryGetDecimal(out var completionRate))
+			return null;
+
+		var estimate = promptRate * 25m + completionRate * 0.25m;
+		return decimal.Round(estimate, 2, MidpointRounding.AwayFromZero);
 	}
 }

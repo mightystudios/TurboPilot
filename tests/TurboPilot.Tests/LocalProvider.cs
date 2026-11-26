@@ -23,6 +23,15 @@ internal sealed class LocalProvider : IAsyncDisposable
 	public int DisabledServerRequests;
 	public int WarmupRequests;
 
+	/// <summary>Answer /models the way NanoGPT does: minimal by default, detailed with detailed=true.</summary>
+	public bool NanoGptModels { get; set; }
+
+	/// <summary>Reject a /models request carrying detailed=true with an HTTP error.</summary>
+	public bool RejectDetailedModels { get; set; }
+
+	/// <summary>Answer a /models request carrying detailed=true with an error body.</summary>
+	public bool ErrorBodyDetailedModels { get; set; }
+
 	public LocalProvider()
 	{
 		using var socket = new TcpListener(IPAddress.Loopback, 0);
@@ -67,7 +76,28 @@ internal sealed class LocalProvider : IAsyncDisposable
 			}
 			if (context.Request.Url!.AbsolutePath.EndsWith("/models"))
 			{
+				var detailed = context.Request.Url.Query.Contains("detailed=true", StringComparison.Ordinal);
+				if (detailed && RejectDetailedModels)
+				{
+					context.Response.StatusCode = 400;
+					return;
+				}
 				context.Response.ContentType = "application/json";
+				if (detailed && ErrorBodyDetailedModels)
+				{
+					await WriteAsync(context.Response, """{"error":{"message":"unknown query parameter"}}""");
+					return;
+				}
+				if (NanoGptModels)
+				{
+					// NanoGPT keeps the default response minimal and reports
+					// context_length only with detailed=true; paused entries
+					// carry available:false.
+					await WriteAsync(context.Response, detailed
+						? """{"data":[{"id":"nano-model","object":"model","created":1,"owned_by":"nano","context_length":131072,"max_output_tokens":8192,"capabilities":{"reasoning":true,"tool_calling":true},"pricing":{"prompt":0.518,"completion":1,"currency":"USD","unit":"per_million_tokens"}},{"id":"nano-model-two","object":"model","created":1,"owned_by":"nano","context_length":262144},{"id":"nano-paused","object":"model","created":1,"owned_by":"nano","available":false,"context_length":8192}]}"""
+						: """{"data":[{"id":"nano-model","object":"model","created":1,"owned_by":"nano"},{"id":"nano-model-two","object":"model","created":1,"owned_by":"nano"}]}""");
+					return;
+				}
 				await WriteAsync(context.Response, """{"data":[{"id":"test-model","max_context_window":32768},{"id":"test-model-two","max_context_window":65536}]}""");
 				return;
 			}

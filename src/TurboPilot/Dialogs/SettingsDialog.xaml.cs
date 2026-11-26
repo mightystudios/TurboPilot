@@ -232,7 +232,7 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 		}
 		else
 		{
-			textEndpointPreview.Text = "Enter a host and port to query the server.";
+			textEndpointPreview.Text = "Enter a host name or IP address to query the server.";
 			textEndpointPreview.Foreground = ErrorBrush;
 		}
 	}
@@ -262,7 +262,7 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 		{
 			if (!TryBuildEndpoint(out endpoint, out _))
 			{
-				SetStatus("Enter a host and port to query the server.", isError: true);
+				SetStatus("Enter a host name or IP address to query the server.", isError: true);
 				return;
 			}
 		}
@@ -669,8 +669,11 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 
 	/// <summary>
 	/// Composes host, port, and path into an absolute base URL. Forgiving of
-	/// a pasted scheme in the host field, an embedded host:port, or an IPv6
-	/// literal in brackets. Defaults to http when no scheme is supplied.
+	/// a pasted scheme in the host field, an embedded host:port, an IPv6
+	/// literal in brackets, or a whole URL pasted into the host field. The
+	/// port and the API path are both optional: without a port the scheme's
+	/// default applies, and without a path the URL is used exactly as given.
+	/// Defaults to http when no scheme is supplied.
 	/// </summary>
 	private bool TryBuildEndpoint(out string endpoint, out string error)
 	{
@@ -696,9 +699,15 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 			host = host.Substring(8);
 		}
 
+		// A pasted URL may carry its API path with it; keep it for when the
+		// path field is empty rather than silently dropping it.
+		var hostPath = "";
 		var slash = host.IndexOf('/');
 		if (slash >= 0)
+		{
+			hostPath = host.Substring(slash);
 			host = host.Substring(0, slash);
+		}
 
 		var portText = textBoxPort.Text.Trim();
 
@@ -731,25 +740,32 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 			return false;
 		}
 
-		if (portText.Length == 0)
+		// The port is optional: an empty field leaves it out of the URL, so
+		// the scheme's default port applies.
+		var port = "";
+		if (portText.Length > 0)
 		{
-			error = "Enter the server port.";
-			return false;
+			if (!int.TryParse(portText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
+				|| number < 1 || number > 65535)
+			{
+				error = "Port must be a number between 1 and 65535.";
+				return false;
+			}
+			port = ":" + number.ToString(CultureInfo.InvariantCulture);
 		}
 
-		if (!int.TryParse(portText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var port)
-			|| port < 1 || port > 65535)
-		{
-			error = "Port must be a number between 1 and 65535.";
-			return false;
-		}
-
+		// The API path is optional too: the explicit field wins, then any
+		// path pasted with the host, and when neither exists the URL is
+		// used exactly as given.
 		var path = textBoxPath.Text.Trim();
-		if (path.Length == 0) path = "/v1";
-		if (!path.StartsWith("/", StringComparison.Ordinal)) path = "/" + path;
-		path = path.TrimEnd('/');
+		if (path.Length == 0) path = hostPath;
+		if (path.Length > 0)
+		{
+			if (!path.StartsWith("/", StringComparison.Ordinal)) path = "/" + path;
+			path = path.TrimEnd('/');
+		}
 
-		var candidate = scheme + "://" + host + ":" + port.ToString(CultureInfo.InvariantCulture) + path;
+		var candidate = scheme + "://" + host + port + path;
 		if (!Uri.TryCreate(candidate, UriKind.Absolute, out _))
 		{
 			error = "Could not form a valid URL from the host, port, and path.";
@@ -762,8 +778,11 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 
 	/// <summary>
 	/// Splits an existing base URL into host, port, and API path for
-	/// pre-populating the fields. Leaves fields blank / defaulted when the
-	/// value is missing or unparseable.
+	/// pre-populating the fields. A URL without an explicit port or path
+	/// round-trips with those fields blank, so it is rebuilt exactly as
+	/// given, and a scheme other than the http default stays with the
+	/// host. Without a saved URL the fields get blank defaults, with /v1
+	/// as the customary API path of local servers.
 	/// </summary>
 	private static void SplitEndpoint(string endpoint, out string host, out string port, out string path)
 	{
@@ -775,10 +794,12 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 
 		if (Uri.TryCreate(endpoint.Trim(), UriKind.Absolute, out var uri))
 		{
-			host = uri.Host;
-			port = uri.Port > 0 ? uri.Port.ToString(CultureInfo.InvariantCulture) : "";
+			host = string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase)
+				? uri.Host
+				: uri.Scheme + "://" + uri.Host;
+			port = uri.IsDefaultPort ? "" : uri.Port.ToString(CultureInfo.InvariantCulture);
 			path = string.IsNullOrEmpty(uri.AbsolutePath) || uri.AbsolutePath == "/"
-				? "/v1"
+				? ""
 				: uri.AbsolutePath.TrimEnd('/');
 		}
 	}

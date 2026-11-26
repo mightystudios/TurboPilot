@@ -388,6 +388,32 @@ internal static class RuntimeChecks
 			Console.WriteLine("PASS native enabled server configuration and disabled-server isolation");
 		}
 
+		var historyCount = workspace.Store.List(out _).Count;
+		await using (var managed = workspace.CreateChat())
+		{
+			await managed.StartManagedEpochAsync(
+				sessionId,
+				options with { Mode = "writer.agent" });
+			Check.Equal(sessionId, managed.SessionId,
+				"A managed role epoch keeps the logical Past Sessions identity.");
+			Check.True(managed.ProviderSessionId != sessionId,
+				"A managed role epoch creates a fresh provider context.");
+			Check.Equal(0, managed.ContextUsedTokens,
+				"A managed role epoch starts with an empty model context.");
+			provider.Replies.Enqueue(new LocalProvider.Reply("Managed epoch response."));
+			await SendManagedAndWaitAsync(
+				managed,
+				"INTERNAL_COORDINATED_PROMPT",
+				"[ORCHESTRATOR] Review the active phase.");
+			Check.True(
+				managed.Transcript.Contains("[ORCHESTRATOR] Review the active phase.")
+				&& !managed.Transcript.Contains("INTERNAL_COORDINATED_PROMPT"),
+				"Persist a concise role frame instead of the internal coordination prompt.");
+			Check.Equal(historyCount, workspace.Store.List(out _).Count,
+				"Managed context resets must not create extra Past Sessions records.");
+			Console.WriteLine("PASS managed context reset with one logical history record");
+		}
+
 		await using (var canceled = workspace.CreateChat())
 		{
 			var starting = canceled.StartAsync(options);
@@ -403,6 +429,21 @@ internal static class RuntimeChecks
 		(CopilotSession)typeof(ChatService).GetField("_session", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(chat)!;
 
 	internal static async Task SendAndWaitAsync(ChatService chat, string prompt, IReadOnlyList<string>? attachments = null)
+		=> await SendAndWaitAsync(
+			chat,
+			() => chat.SendAsync(prompt, attachments));
+
+	private static async Task SendManagedAndWaitAsync(
+		ChatService chat,
+		string prompt,
+		string displayPrompt) =>
+		await SendAndWaitAsync(
+			chat,
+			() => chat.SendManagedAsync(prompt, displayPrompt));
+
+	private static async Task SendAndWaitAsync(
+		ChatService chat,
+		Func<Task> send)
 	{
 		var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 		var started = false;
@@ -416,7 +457,7 @@ internal static class RuntimeChecks
 		chat.StateChanged += OnStateChanged;
 		try
 		{
-			await chat.SendAsync(prompt, attachments);
+			await send();
 			await idle.Task.WaitAsync(TimeSpan.FromSeconds(30));
 			await chat.WhenRenderedAsync().WaitAsync(TimeSpan.FromSeconds(10));
 			Check.True(!chat.Transcript.Contains("[error]"), "The runtime reported an error: " + chat.Transcript);

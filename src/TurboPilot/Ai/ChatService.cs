@@ -57,6 +57,7 @@ public sealed partial class ChatService : IAsyncDisposable
 	private Task? _disposeTask;
 	private AgentMode _agentMode;
 	private bool _startAttempted;
+	private string? _providerSessionId;
 	private bool _historyActive;
 	private readonly List<RenderPart> _renderParts = [];
 	private readonly List<OutputPageRecord> _outputPages = [];
@@ -147,6 +148,7 @@ public sealed partial class ChatService : IAsyncDisposable
 	public TaskProgress? Progress { get; private set; }
 
 	public string? SessionId { get; private set; }
+	internal string? ProviderSessionId => _providerSessionId;
 	public string Model => _options.Model;
 	public bool IsWorking => _isWorking;
 	public bool IsWarming { get { lock (_sync) return _isWarming; } }
@@ -215,6 +217,11 @@ public sealed partial class ChatService : IAsyncDisposable
 		get { lock (_sync) return _questions.Count > 0; }
 	}
 
+	internal string? PendingQuestionText
+	{
+		get { lock (_sync) return _questions.TryPeek(out var question) ? question.Text : null; }
+	}
+
 	internal void SetShellAuthenticationHandler(
 		Func<ShellAuthenticationRequest, CancellationToken, Task<ShellAuthenticationResponse>> handler)
 	{
@@ -229,12 +236,22 @@ public sealed partial class ChatService : IAsyncDisposable
 	}
 
 	public Task StartAsync(ChatSessionOptions options, CancellationToken cancellationToken = default) =>
-		ConnectAsync(options, null, cancellationToken);
+		ConnectAsync(options, null, resumeProvider: false, cancellationToken);
 
 	public Task ResumeAsync(string sessionId, ChatSessionOptions options, CancellationToken cancellationToken = default) =>
-		ConnectAsync(options, sessionId, cancellationToken);
+		ConnectAsync(options, sessionId, resumeProvider: true, cancellationToken);
 
-	private async Task ConnectAsync(ChatSessionOptions options, string? resumeId, CancellationToken cancellationToken)
+	internal Task StartManagedEpochAsync(
+		string sessionId,
+		ChatSessionOptions options,
+		CancellationToken cancellationToken = default) =>
+		ConnectAsync(options, sessionId, resumeProvider: false, cancellationToken);
+
+	private async Task ConnectAsync(
+		ChatSessionOptions options,
+		string? historySessionId,
+		bool resumeProvider,
+		CancellationToken cancellationToken)
 	{
 		using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
 		var token = linked.Token;
@@ -263,12 +280,17 @@ public sealed partial class ChatService : IAsyncDisposable
 			_options = options with { Customizations = options.Customizations.Clone() };
 			_agentMode = AgentModeOf(options.Mode);
 			_fileIndex = new WorkspaceFileIndex(options.WorkspaceFolder);
-			SessionId = resumeId ?? GenerateSessionId(options.WorkspaceFolder);
+			SessionId = historySessionId ?? GenerateSessionId(options.WorkspaceFolder);
+			_providerSessionId = resumeProvider
+				? SessionId
+				: historySessionId is null
+					? SessionId
+					: GenerateSessionId(options.WorkspaceFolder);
 			ContextWindowTokens = options.ContextWindowTokens;
 
-			if (resumeId is not null)
+			if (historySessionId is not null)
 			{
-				_record = _store.Load(resumeId);
+				_record = _store.Load(historySessionId);
 				var pages = _store.ReadOutputPages(_record);
 				var transcript = string.Concat(pages.Select(page => page.Raw));
 				var rendered = string.Concat(pages.Select(page => page.Rendered));
@@ -279,7 +301,7 @@ public sealed partial class ChatService : IAsyncDisposable
 					_currentOutputPageId = _outputPages[^1].Id;
 					foreach (var page in pages)
 						_renderParts.Add(new RenderPart(null, page.Id, page.Rendered));
-					ContextUsedTokens = _record.ContextUsedTokens;
+					ContextUsedTokens = resumeProvider ? _record.ContextUsedTokens : 0;
 					_sessionAicNano = _record.AicNano;
 					if (ContextWindowTokens <= 0)
 						ContextWindowTokens = _record.ContextWindowTokens;
@@ -294,8 +316,8 @@ public sealed partial class ChatService : IAsyncDisposable
 				OutputPageStarted?.Invoke(_currentOutputPageId);
 			}
 
-			SessionConfigBase config = resumeId is null
-				? new SessionConfig { SessionId = SessionId }
+			SessionConfigBase config = !resumeProvider
+				? new SessionConfig { SessionId = _providerSessionId }
 				: new ResumeSessionConfig { ContinuePendingWork = false };
 			SessionConfiguration.Apply(config, _options, _applicationInstructionsPath);
 			config.OnPermissionRequest = HandlePermissionRequestAsync;
@@ -316,7 +338,7 @@ public sealed partial class ChatService : IAsyncDisposable
 
 			_session = config is SessionConfig create
 				? await _client.CreateSessionAsync(create, token)
-				: await _client.ResumeSessionAsync(SessionId, (ResumeSessionConfig)config, token);
+				: await _client.ResumeSessionAsync(_providerSessionId!, (ResumeSessionConfig)config, token);
 			token.ThrowIfCancellationRequested();
 #pragma warning disable GHCP001
 			await _session.Rpc.Mode.SetAsync(SessionModeOf(_agentMode), cancellationToken: token);
@@ -344,7 +366,11 @@ public sealed partial class ChatService : IAsyncDisposable
 				_record.Permissions = PermissionService.Snapshot(_options.WorkspaceFolder);
 				SaveUsage();
 			}
-			AddNotice(NoticeFormatter.Banner($"{(resumeId is null ? "Session" : "Resumed")} {SessionId} | {_options.Model} | {_options.Mode}"));
+			var connectionLabel = historySessionId is null
+				? "Session"
+				: resumeProvider ? "Resumed" : "Context reset";
+			AddNotice(NoticeFormatter.Banner(
+				$"{connectionLabel} {SessionId} | {_options.Model} | {_options.Mode}"));
 			_sessionIdlePending = false;
 			_isWorking = false;
 			TouchActivity();
@@ -371,7 +397,24 @@ public sealed partial class ChatService : IAsyncDisposable
 		}
 	}
 
-	public async Task SendAsync(string prompt, IReadOnlyList<string>? attachmentPaths = null, CancellationToken cancellationToken = default)
+	public Task SendAsync(
+		string prompt,
+		IReadOnlyList<string>? attachmentPaths = null,
+		CancellationToken cancellationToken = default) =>
+		SendCoreAsync(prompt, prompt, attachmentPaths, cancellationToken);
+
+	internal Task SendManagedAsync(
+		string prompt,
+		string displayPrompt,
+		IReadOnlyList<string>? attachmentPaths = null,
+		CancellationToken cancellationToken = default) =>
+		SendCoreAsync(prompt, displayPrompt, attachmentPaths, cancellationToken);
+
+	private async Task SendCoreAsync(
+		string prompt,
+		string displayPrompt,
+		IReadOnlyList<string>? attachmentPaths,
+		CancellationToken cancellationToken)
 	{
 		using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
 		if (IsWorking && !HasPendingQuestion && _session is { } activeSession)
@@ -434,7 +477,7 @@ public sealed partial class ChatService : IAsyncDisposable
 			var carriesBootstrap = _record is { BootstrapPending: true, Bootstrap: not null };
 			if (carriesBootstrap)
 				message.Prompt = BuildBootstrapPrompt(_record!.Bootstrap!, message.Prompt);
-			RecordUserInput(prompt, request: true);
+			RecordUserInput(displayPrompt, request: true);
 			if (attachmentPaths is { Count: > 0 })
 				AddNotice(NoticeFormatter.Status("attached", string.Join(", ", attachmentPaths.Select(Path.GetFileName))));
 

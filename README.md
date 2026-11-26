@@ -130,6 +130,13 @@ flowchart LR
     Verify --> Orchestrate
 ```
 
+After a planner produces a validated phase manifest, choose **Session > Begin
+Coordinated Run**. TurboPilot keeps one visible run and one saved history entry,
+then alternates fresh orchestrator and implementor contexts using the selected
+session profile. Each phase result is reviewed before the next context starts,
+and a paused run resumes from durable state rather than relying on hidden model
+memory.
+
 ## Development
 
 Run the dependency-free checks:

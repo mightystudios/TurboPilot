@@ -13,6 +13,17 @@ internal static class SessionLaunch
 			request.Attachments.Count == 0 ? null : request.Attachments,
 			cancellationToken);
 
+	internal static Task SubmitManagedInitialPromptAsync(
+		ChatService chat,
+		SessionLaunchRequest request,
+		string displayPrompt,
+		CancellationToken cancellationToken = default) =>
+		chat.SendManagedAsync(
+			request.InitialPrompt,
+			displayPrompt,
+			request.Attachments.Count == 0 ? null : request.Attachments,
+			cancellationToken);
+
 	internal static Task SubmitContinuationAsync(
 		ChatService chat,
 		SessionControlCommand command,

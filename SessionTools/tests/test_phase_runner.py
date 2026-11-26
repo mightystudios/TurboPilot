@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -17,10 +18,15 @@ sys.path.insert(0, str(ROOT / "src"))
 from mighty_ai_tools.phase_runner import (
     RunnerError,
     advance_phase,
+    apply_coordinated_decision,
+    attach_orchestration,
     close_orchestration,
     complete_phase,
     continue_phase,
+    enter_review,
     inspect_orchestration,
+    record_coordinated_decision,
+    rebind_attached_orchestration,
     rewind_phase,
     rework_phase,
     start_orchestration,
@@ -34,6 +40,10 @@ def write_json(path: Path, value: object) -> None:
 
 
 def write_manifest(root: Path) -> Path:
+    (root / "master.md").write_text(
+        "# Master roadmap\n",
+        encoding="ascii",
+    )
     for phase_id in ("01", "02"):
         (root / f"phase-{phase_id}.md").write_text(
             f"# Phase {phase_id}\n",
@@ -194,6 +204,28 @@ class PhaseRunnerTests(unittest.TestCase):
         write_json(candidate, candidate_result(phase_id))
         return complete_phase(response["statePath"], candidate)
 
+    def attach(self) -> dict[str, object]:
+        return attach_orchestration(
+            self.manifest,
+            self.executable,
+            os.getpid(),
+            "history-session",
+        )
+
+    def acknowledge_replacement(
+        self,
+        response: dict[str, object],
+    ) -> dict[str, object]:
+        state = state_from(response)
+        pending = state["pendingReplacement"]
+        self.assertIsInstance(pending, dict)
+        write_session_status(
+            Path(pending["requestPath"]),
+            state="idle",
+            process_id=os.getpid(),
+        )
+        return state
+
     def test_start_uses_native_control_contract(self) -> None:
         response = self.start()
         state = state_from(response)
@@ -223,6 +255,158 @@ class PhaseRunnerTests(unittest.TestCase):
         self.assertIn('python "', request["initialPrompt"])
         self.assertIn('--state "', request["initialPrompt"])
         self.assertIn("After completion, stop", request["initialPrompt"])
+
+    def test_attach_starts_orchestrator_without_launching_process(self) -> None:
+        with mock.patch(
+            "mighty_ai_tools.phase_runner._launch_process"
+        ) as launch:
+            response = self.attach()
+
+        state = state_from(response)
+        request = json.loads(
+            Path(state["activeRequestPath"]).read_text(encoding="ascii")
+        )
+        self.assertEqual(response["activeRole"], "orchestrator")
+        self.assertEqual(state["processId"], os.getpid())
+        self.assertEqual(request["mode"], "phase-orchestrator.agent")
+        self.assertIn("--action dispatch", request["initialPrompt"])
+        self.assertEqual(len(request["attachments"]), 2)
+        launch.assert_not_called()
+
+    def test_coordinated_dispatch_completion_review_and_advance(self) -> None:
+        response = self.attach()
+        decision = record_coordinated_decision(
+            response["statePath"],
+            "dispatch",
+        )
+        self.assertEqual(decision["action"], "dispatch")
+
+        pending = apply_coordinated_decision(
+            response["statePath"],
+            timeout=0,
+        )
+        state = self.acknowledge_replacement(pending)
+        executor_request = Path(state["pendingReplacement"]["requestPath"])
+        dispatched = apply_coordinated_decision(
+            response["statePath"],
+            timeout=0,
+        )
+        dispatched_state = state_from(dispatched)
+        self.assertEqual(dispatched["activeRole"], "executor")
+        self.assertEqual(dispatched_state["phaseState"], "running")
+        self.assertFalse(Path(decision["decisionPath"]).exists())
+        journal_path = Path(dispatched_state["runDirectory"]) / "orchestrator-decisions.json"
+        journal = json.loads(journal_path.read_text(encoding="ascii"))
+        self.assertEqual([item["action"] for item in journal], ["dispatch"])
+
+        self.complete(response)
+        review_pending = enter_review(response["statePath"], timeout=0)
+        review_state = self.acknowledge_replacement(review_pending)
+        review_request = Path(review_state["pendingReplacement"]["requestPath"])
+        reviewed = enter_review(response["statePath"], timeout=0)
+        reviewed_state = state_from(reviewed)
+        review_launch = json.loads(review_request.read_text(encoding="ascii"))
+        self.assertEqual(reviewed["activeRole"], "orchestrator")
+        self.assertEqual(reviewed_state["phaseState"], "completed")
+        self.assertNotEqual(executor_request, review_request)
+        self.assertIn(str(journal_path), review_launch["attachments"])
+
+        record_coordinated_decision(response["statePath"], "advance")
+        advance_pending = apply_coordinated_decision(
+            response["statePath"],
+            timeout=0,
+        )
+        self.acknowledge_replacement(advance_pending)
+        advanced = apply_coordinated_decision(
+            response["statePath"],
+            timeout=0,
+        )
+        self.assertEqual(advanced["activePhaseId"], "02")
+        self.assertEqual(advanced["activeRole"], "executor")
+
+    def test_final_coordinated_advance_releases_without_close_command(self) -> None:
+        response = self.attach()
+        record_coordinated_decision(response["statePath"], "dispatch")
+        pending = apply_coordinated_decision(response["statePath"], timeout=0)
+        self.acknowledge_replacement(pending)
+        apply_coordinated_decision(response["statePath"], timeout=0)
+        self.complete(response)
+        review_pending = enter_review(response["statePath"], timeout=0)
+        self.acknowledge_replacement(review_pending)
+        enter_review(response["statePath"], timeout=0)
+        record_coordinated_decision(response["statePath"], "advance")
+        successor_pending = apply_coordinated_decision(
+            response["statePath"],
+            timeout=0,
+        )
+        self.acknowledge_replacement(successor_pending)
+        apply_coordinated_decision(response["statePath"], timeout=0)
+
+        self.complete(response, "02")
+        review_pending = enter_review(response["statePath"], timeout=0)
+        self.acknowledge_replacement(review_pending)
+        enter_review(response["statePath"], timeout=0)
+        decision = record_coordinated_decision(response["statePath"], "advance")
+        completed = apply_coordinated_decision(
+            response["statePath"],
+            timeout=0,
+        )
+        state = state_from(response)
+
+        self.assertEqual(completed["phaseState"], "closed")
+        self.assertEqual(completed["activeRole"], "orchestrator")
+        self.assertFalse(Path(state["controlPath"]).exists())
+        self.assertFalse(Path(decision["decisionPath"]).exists())
+
+    def test_rebind_reconstructs_active_role_in_new_launch(self) -> None:
+        response = self.attach()
+        decision = record_coordinated_decision(
+            response["statePath"],
+            "dispatch",
+        )
+        before = state_from(response)
+        rebound = rebind_attached_orchestration(
+            response["statePath"],
+            os.getpid(),
+        )
+        after = state_from(response)
+
+        self.assertEqual(rebound["activeRole"], "orchestrator")
+        self.assertNotEqual(before["activeLaunchId"], after["activeLaunchId"])
+        self.assertEqual(after["processId"], os.getpid())
+        rebound_decision = json.loads(
+            Path(decision["decisionPath"]).read_text(encoding="ascii")
+        )
+        self.assertEqual(
+            rebound_decision["targetLaunchId"],
+            after["activeLaunchId"],
+        )
+
+    def test_rebind_executor_preserves_corrective_prompt(self) -> None:
+        response = self.attach()
+        record_coordinated_decision(response["statePath"], "dispatch")
+        pending = apply_coordinated_decision(response["statePath"], timeout=0)
+        self.acknowledge_replacement(pending)
+        apply_coordinated_decision(response["statePath"], timeout=0)
+        state = state_from(response)
+        request_path = Path(state["activeRequestPath"])
+        request = json.loads(request_path.read_text(encoding="ascii"))
+        request["initialPrompt"] += "\nCORRECTIVE_RESUME_SENTINEL"
+        write_json(request_path, request)
+
+        rebound = rebind_attached_orchestration(
+            response["statePath"],
+            os.getpid(),
+        )
+        rebound_request = json.loads(
+            Path(rebound["activeRequestPath"]).read_text(encoding="ascii")
+        )
+
+        self.assertEqual(rebound["activeRole"], "executor")
+        self.assertIn(
+            "CORRECTIVE_RESUME_SENTINEL",
+            rebound_request["initialPrompt"],
+        )
 
     def test_repeated_start_reuses_live_process(self) -> None:
         first = self.start()

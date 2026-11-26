@@ -31,6 +31,7 @@ internal static class SlashCommands
 		new("/compact", "Summarize the conversation to reclaim context"),
 		new("/reset", "Start the conversation over, keeping the settings"),
 		new("/session", "Open settings to begin or change the session"),
+		new("/phase-run", "Begin a coordinated run from a phase manifest"),
 		new("/details", "List what the session is running with"),
 		new("/tasks", "Inspect background agents and shell commands"),
 		new("/save", "Save the transcript to a file"),

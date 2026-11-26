@@ -38,7 +38,7 @@
                     <RadioButton x:Name="radioByok" Content="BYOK (OpenAI-compatible)"
 							Margin="16,0,0,0" VerticalAlignment="Center"
 							Checked="OnServiceChanged"
-							ToolTip="Any OpenAI-compatible server addressed by host and port (Lemonade, Ollama, vLLM, Foundry Local, ...)"/>
+							ToolTip="Any OpenAI-compatible server addressed by a URL (Lemonade, Ollama, vLLM, Foundry Local, ...)"/>
                 </StackPanel>
 
                 <!-- Endpoint parts. Enabled only while BYOK is selected. -->
@@ -66,11 +66,11 @@
                     <TextBox x:Name="textBoxPort" Grid.Row="1" Grid.Column="1"
 							Margin="0,0,8,0" VerticalAlignment="Center"
 							TextChanged="OnByokFieldChanged"
-							ToolTip="Server port, e.g. 11434"/>
+							ToolTip="Server port, e.g. 11434. Leave empty to use the scheme's default port."/>
                     <TextBox x:Name="textBoxPath" Grid.Row="1" Grid.Column="2"
 							Margin="0,0,8,0" VerticalAlignment="Center"
 							TextChanged="OnByokFieldChanged"
-							ToolTip="API base path, e.g. /api/v1 or /v1"/>
+							ToolTip="API base path, e.g. /api/v1 or /v1. Leave empty to use the URL exactly as given."/>
                     <TextBox x:Name="textBoxApiKey" Grid.Row="1" Grid.Column="3"
 							VerticalAlignment="Center"
 							ToolTip="Bearer token sent with the request. Local servers usually accept anything."/>

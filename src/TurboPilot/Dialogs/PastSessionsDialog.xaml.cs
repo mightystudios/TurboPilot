@@ -48,6 +48,9 @@ public partial class PastSessionsDialog : TurbolandFloatingDialog
 			session.SessionId.Contains(search, StringComparison.OrdinalIgnoreCase)
 			|| session.ArchiveSentence.Contains(search, StringComparison.OrdinalIgnoreCase)
 			|| session.Description.Contains(search, StringComparison.OrdinalIgnoreCase)
+			|| (session.CoordinatedRun?.RoadmapId.Contains(
+				search,
+				StringComparison.OrdinalIgnoreCase) ?? false)
 			|| (session.Options.WorkspaceFolder?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false))
 			.ToList();
 		listSessions.SelectedIndex = listSessions.Items.Count > 0 ? 0 : -1;
@@ -78,9 +81,11 @@ public partial class PastSessionsDialog : TurbolandFloatingDialog
 		var picked = listSessions.SelectedItems.OfType<SessionRecord>().ToList();
 		var selected = picked.Count == 1 ? picked[0] : null;
 		var deletable = Deletable();
+		var resumable = selected?.CoordinatedRun?.Status is not (
+			CoordinatedRunStatuses.Completed or CoordinatedRunStatuses.Canceled);
 
 		buttonView.IsEnabled = selected is not null && !IsCurrent(selected);
-		buttonResume.IsEnabled = selected is not null && !IsCurrent(selected);
+		buttonResume.IsEnabled = selected is not null && !IsCurrent(selected) && resumable;
 		buttonDelete.IsEnabled = _store is not null && deletable.Count > 0;
 
 		textCount.Text = picked.Count switch
@@ -107,6 +112,15 @@ public partial class PastSessionsDialog : TurbolandFloatingDialog
 			$"Model: {(string.IsNullOrWhiteSpace(selected.Options.Model) ? "default" : selected.Options.Model)}",
 			$"Mode: {selected.Options.Mode} | Service: {(selected.Options.UseByok ? selected.Options.ByokEndpoint : "Cloud")}",
 		};
+		if (selected.CoordinatedRun is { } run)
+		{
+			lines.Add(
+				$"Coordinated run: {run.Status} | Phase {run.ActivePhaseId} | "
+				+ (run.ActiveRole == "executor" ? "implementor" : run.ActiveRole));
+			lines.Add($"Roadmap: {run.RoadmapId}");
+			if (!string.IsNullOrWhiteSpace(run.Checkpoint))
+				lines.Add($"Checkpoint: {run.Checkpoint}");
+		}
 		// The row already shows the summary clipped. The opening prompt is
 		// only worth the space when there is no summary to have shown.
 		var sentence = selected.ArchiveSentence;

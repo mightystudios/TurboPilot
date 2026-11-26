@@ -44,6 +44,10 @@ CONTROL_DISPOSITIONS = {"abandon", "summarize_and_store"}
 REPLACEMENT_READY_STATES = {"connecting", "running", "waiting_user", "idle"}
 MAXIMUM_CONTINUATION_PROMPT_CHARACTERS = 32 * 1024
 MAXIMUM_CONTINUATION_ATTACHMENTS = 32
+ORCHESTRATOR_MODE = "phase-orchestrator.agent"
+COORDINATED_DECISION_ACTIONS = {"dispatch", "advance", "rework", "rewind"}
+COORDINATED_DECISION_FILE = "orchestrator-decision.json"
+COORDINATED_DECISION_JOURNAL = "orchestrator-decisions.json"
 _PROCESS_LOCK = threading.Lock()
 
 
@@ -166,6 +170,151 @@ def start_orchestration(
         state["updatedAt"] = _utc_now()
         atomic_write_json(state_path, state)
         return _state_response(state_path, state, reused=False)
+
+
+def attach_orchestration(
+    manifest_path: str | Path,
+    executable_path: str | Path,
+    process_id: int,
+    run_id: str,
+    mode: str = "phase-executor.agent",
+) -> dict[str, Any]:
+    manifest_file = Path(manifest_path).resolve()
+    executable = Path(executable_path).resolve()
+    manifest = _load_object(manifest_file, "phase manifest")
+    _validate_manifest(manifest)
+    _validate_capabilities(executable)
+    selected_mode = _nonempty(mode, "mode")
+    selected_run_id = _safe_name(_nonempty(run_id, "run id"))
+    roadmap_id = _required_string(manifest, "roadmapId", "phase manifest")
+    workspace = Path(
+        _required_string(manifest, "workspace", "phase manifest")
+    ).resolve()
+    if not workspace.is_dir():
+        raise RunnerError(f"phase workspace does not exist: {workspace}")
+    if _positive_int_or_none(process_id) is None:
+        raise RunnerError("process id must be positive")
+
+    run_directory = (
+        manifest_file.parent
+        / ".mighty-ai-runs"
+        / f"{_safe_name(roadmap_id)}-coordinated-{selected_run_id}"
+    )
+    state_path = run_directory / "orchestration-state.json"
+    with _exclusive_lock(run_directory):
+        if state_path.exists():
+            state = _load_state(state_path)
+            _validate_existing_run(
+                state,
+                manifest_file,
+                selected_mode,
+                roadmap_id,
+            )
+            return _state_response(state_path, state, reused=True)
+
+        phase = _ordered_phases(manifest)[0]
+        phase_id = _required_string(phase, "phaseId", "first phase")
+        state = _new_state(
+            roadmap_id=roadmap_id,
+            manifest_path=manifest_file,
+            executable_path=executable,
+            run_directory=run_directory,
+            mode=selected_mode,
+            phase_id=phase_id,
+        )
+        state["processId"] = process_id
+        launch = _create_orchestrator_launch(
+            manifest=manifest,
+            manifest_path=manifest_file,
+            state_path=state_path,
+            state=state,
+            phase_id=phase_id,
+            review=False,
+        )
+        _activate_launch(state, launch, "starting")
+        state["progress"] = _progress(
+            None,
+            f"Coordinated run is ready for Phase {phase_id} dispatch review.",
+        )
+        atomic_write_json(state_path, state)
+        return _state_response(state_path, state, reused=False)
+
+
+def rebind_attached_orchestration(
+    state_path: str | Path,
+    process_id: int,
+) -> dict[str, Any]:
+    if _positive_int_or_none(process_id) is None:
+        raise RunnerError("process id must be positive")
+    state_file = Path(state_path).resolve()
+    with _exclusive_lock(state_file.parent):
+        state = _load_state(state_file)
+        if state["phaseState"] == "closed":
+            raise RunnerError("a completed coordinated run cannot be resumed")
+        if state["pendingReplacement"] is not None:
+            _promote_pending(state, state["pendingReplacement"])
+
+        manifest_path = Path(state["manifestPath"]).resolve()
+        manifest = _load_object(manifest_path, "phase manifest")
+        _validate_manifest(manifest)
+        active_request = _load_optional_object(
+            Path(state["activeRequestPath"]),
+            "active launch request",
+        )
+        decision_path = _coordinated_decision_path(state)
+        pending_decision = _load_optional_object(
+            decision_path,
+            "orchestrator decision",
+        )
+        role = (
+            "orchestrator"
+            if state["phaseState"] == "completed"
+            or active_request is not None
+            and active_request.get("mode") == ORCHESTRATOR_MODE
+            else "executor"
+        )
+        if role == "orchestrator":
+            review = Path(state["activeResultPath"]).is_file()
+            launch = _create_orchestrator_launch(
+                manifest=manifest,
+                manifest_path=manifest_path,
+                state_path=state_file,
+                state=state,
+                phase_id=state["activePhaseId"],
+                review=review,
+            )
+            phase_state = "completed" if review else "starting"
+        else:
+            launch = _create_launch(
+                manifest=manifest,
+                manifest_path=manifest_path,
+                state_path=state_file,
+                state=state,
+                phase_id=state["activePhaseId"],
+            )
+            _append_resume_instructions(launch, state, active_request)
+            phase_state = "starting"
+
+        state["processId"] = process_id
+        _activate_launch(state, launch, phase_state)
+        state["progress"] = _progress(
+            state["progress"].get("task"),
+            f"Resuming Phase {state['activePhaseId']} {role} context.",
+        )
+        control_path = Path(state["controlPath"])
+        if control_path.exists():
+            control_path.unlink()
+        if pending_decision is not None:
+            if role == "orchestrator":
+                pending_decision["targetLaunchId"] = state["activeLaunchId"]
+                pending_decision["activePhaseId"] = state["activePhaseId"]
+                _validate_coordinated_decision(pending_decision, state)
+                atomic_write_json(decision_path, pending_decision)
+            else:
+                _archive_coordinated_decision(state, pending_decision)
+                decision_path.unlink()
+        atomic_write_json(state_file, state)
+        return _state_response(state_file, state)
 
 
 def update_progress(
@@ -363,6 +512,276 @@ def continue_phase(
                 response["continuationState"] = "pending"
                 return response
             sleeper(poll_seconds)
+
+
+def record_coordinated_decision(
+    state_path: str | Path,
+    action: str,
+    instructions: str | None = None,
+    target_phase_id: str | None = None,
+) -> dict[str, Any]:
+    state_file = Path(state_path).resolve()
+    selected_action = _nonempty(action, "action").lower()
+    if selected_action not in COORDINATED_DECISION_ACTIONS:
+        raise RunnerError(
+            f"action must be one of {sorted(COORDINATED_DECISION_ACTIONS)}"
+        )
+    selected_instructions = instructions.strip() if instructions else None
+    selected_phase = target_phase_id.strip() if target_phase_id else None
+    if selected_action in {"rework", "rewind"} and not selected_instructions:
+        raise RunnerError(f"{selected_action} requires instructions")
+    if selected_action == "rewind":
+        if selected_phase is None or not _is_phase_id(selected_phase):
+            raise RunnerError("rewind requires a valid target phase")
+    elif selected_phase is not None:
+        raise RunnerError(f"{selected_action} does not accept a target phase")
+
+    with _exclusive_lock(state_file.parent):
+        state = _load_state(state_file)
+        if _active_role(state) != "orchestrator":
+            raise RunnerError("only an active orchestrator context can record a decision")
+        if selected_action == "dispatch":
+            if state["phaseState"] not in {"starting", "running"}:
+                raise RunnerError("dispatch requires an unstarted active phase")
+        elif state["phaseState"] != "completed":
+            raise RunnerError(
+                f"{selected_action} requires a completed active phase"
+            )
+
+        fingerprint = "\0".join(
+            [
+                state["activeLaunchId"],
+                state["activePhaseId"],
+                selected_action,
+                selected_instructions or "",
+                selected_phase or "",
+            ]
+        )
+        decision = {
+            "contractVersion": SCHEMA_VERSION,
+            "decisionId": "decision-"
+            + hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:32],
+            "targetLaunchId": state["activeLaunchId"],
+            "activePhaseId": state["activePhaseId"],
+            "action": selected_action,
+            "instructions": selected_instructions,
+            "targetPhaseId": selected_phase,
+            "createdAt": _utc_now(),
+        }
+        decision_path = _coordinated_decision_path(state)
+        existing = _load_optional_object(decision_path, "orchestrator decision")
+        if existing is not None:
+            comparable = dict(existing)
+            comparable.pop("createdAt", None)
+            supplied = dict(decision)
+            supplied.pop("createdAt", None)
+            if comparable != supplied:
+                raise RunnerError(
+                    "the active orchestrator already recorded a different decision"
+                )
+            decision = existing
+        else:
+            atomic_write_json(decision_path, decision)
+        return {
+            "decisionPath": str(decision_path),
+            **decision,
+        }
+
+
+def dispatch_phase(
+    state_path: str | Path,
+    timeout: float = 30.0,
+    poll_seconds: float = 0.25,
+    *,
+    process_checker: Callable[[int], bool] | None = None,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    if timeout < 0:
+        raise RunnerError("timeout must be zero or greater")
+    if poll_seconds <= 0:
+        raise RunnerError("poll-seconds must be greater than zero")
+    state_file = Path(state_path).resolve()
+    checker = process_checker or _process_is_alive
+    with _exclusive_lock(state_file.parent):
+        state = _load_state(state_file)
+        if state["pendingReplacement"] is not None:
+            _ensure_pending_control(state)
+            state = _wait_for_replacement(
+                state_file,
+                state,
+                timeout,
+                poll_seconds,
+                sleeper,
+            )
+            return _state_response(state_file, state)
+        if _active_role(state) != "orchestrator":
+            raise RunnerError("dispatch requires an active orchestrator context")
+        if state["phaseState"] not in {"starting", "running"}:
+            raise RunnerError("dispatch requires an unstarted active phase")
+        process_id = _positive_int_or_none(state.get("processId"))
+        if process_id is None or not checker(process_id):
+            raise RunnerError("dispatch requires a live attached TurboPilot process")
+
+        manifest_path = Path(state["manifestPath"]).resolve()
+        manifest = _load_object(manifest_path, "phase manifest")
+        _validate_manifest(manifest)
+        launch = _create_launch(
+            manifest=manifest,
+            manifest_path=manifest_path,
+            state_path=state_file,
+            state=state,
+            phase_id=state["activePhaseId"],
+        )
+        _begin_replacement(
+            state,
+            launch,
+            process_id,
+            f"Dispatching Phase {state['activePhaseId']} to the implementor.",
+        )
+        atomic_write_json(state_file, state)
+        _ensure_pending_control(state)
+        state = _wait_for_replacement(
+            state_file,
+            state,
+            timeout,
+            poll_seconds,
+            sleeper,
+        )
+        return _state_response(state_file, state)
+
+
+def enter_review(
+    state_path: str | Path,
+    timeout: float = 30.0,
+    poll_seconds: float = 0.25,
+    *,
+    process_checker: Callable[[int], bool] | None = None,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    if timeout < 0:
+        raise RunnerError("timeout must be zero or greater")
+    if poll_seconds <= 0:
+        raise RunnerError("poll-seconds must be greater than zero")
+    state_file = Path(state_path).resolve()
+    checker = process_checker or _process_is_alive
+    with _exclusive_lock(state_file.parent):
+        state = _load_state(state_file)
+        if state["pendingReplacement"] is not None:
+            _ensure_pending_control(state)
+            state = _wait_for_replacement(
+                state_file,
+                state,
+                timeout,
+                poll_seconds,
+                sleeper,
+            )
+            if state["pendingReplacement"] is not None or state["phaseState"] == "failed":
+                return _state_response(state_file, state)
+            if _active_role(state) == "orchestrator":
+                state["phaseState"] = "completed"
+                state["progress"] = _progress(
+                    None,
+                    f"Phase {state['activePhaseId']} is ready for orchestrator review.",
+                )
+                atomic_write_json(state_file, state)
+                return _state_response(state_file, state)
+        if state["phaseState"] != "completed":
+            raise RunnerError("review requires a completed active phase")
+        if _active_role(state) == "orchestrator":
+            return _state_response(state_file, state, reused=True)
+        process_id = _positive_int_or_none(state.get("processId"))
+        if process_id is None or not checker(process_id):
+            raise RunnerError("review requires a live attached TurboPilot process")
+
+        manifest_path = Path(state["manifestPath"]).resolve()
+        manifest = _load_object(manifest_path, "phase manifest")
+        _validate_manifest(manifest)
+        launch = _create_orchestrator_launch(
+            manifest=manifest,
+            manifest_path=manifest_path,
+            state_path=state_file,
+            state=state,
+            phase_id=state["activePhaseId"],
+            review=True,
+        )
+        _begin_replacement(
+            state,
+            launch,
+            process_id,
+            f"Opening orchestrator review for Phase {state['activePhaseId']}.",
+        )
+        atomic_write_json(state_file, state)
+        _ensure_pending_control(state)
+        state = _wait_for_replacement(
+            state_file,
+            state,
+            timeout,
+            poll_seconds,
+            sleeper,
+        )
+        if state["pendingReplacement"] is None and state["phaseState"] != "failed":
+            state["phaseState"] = "completed"
+            state["progress"] = _progress(
+                None,
+                f"Phase {state['activePhaseId']} is ready for orchestrator review.",
+            )
+            atomic_write_json(state_file, state)
+        return _state_response(state_file, state)
+
+
+def apply_coordinated_decision(
+    state_path: str | Path,
+    timeout: float = 30.0,
+    poll_seconds: float = 0.25,
+) -> dict[str, Any]:
+    state_file = Path(state_path).resolve()
+    state = _load_state(state_file)
+    decision_path = _coordinated_decision_path(state)
+    decision = _load_object(decision_path, "orchestrator decision")
+    if (
+        state["pendingReplacement"] is None
+        and (
+            decision.get("targetLaunchId") != state["activeLaunchId"]
+            or state["phaseState"] == "closed"
+        )
+    ):
+        _archive_coordinated_decision(state, decision)
+        decision_path.unlink()
+        return _state_response(state_file, state, reused=True)
+    _validate_coordinated_decision(decision, state)
+    action = decision["action"]
+    if action == "dispatch":
+        response = dispatch_phase(state_file, timeout, poll_seconds)
+    elif action == "advance":
+        response = advance_phase(state_file, timeout, poll_seconds)
+    elif action == "rework":
+        response = rework_phase(
+            state_file,
+            decision["instructions"],
+            timeout,
+            poll_seconds,
+        )
+    else:
+        response = rewind_phase(
+            state_file,
+            decision["targetPhaseId"],
+            decision["instructions"],
+            timeout,
+            poll_seconds,
+        )
+
+    current = _load_state(state_file)
+    if (
+        current["pendingReplacement"] is None
+        and (
+            current["activeLaunchId"] != decision["targetLaunchId"]
+            or current["phaseState"] == "closed"
+        )
+        and decision_path.exists()
+    ):
+        _archive_coordinated_decision(current, decision)
+        decision_path.unlink()
+    return response
 
 
 def rework_phase(
@@ -593,7 +1012,18 @@ def advance_phase(
         process_id = _positive_int_or_none(state.get("processId"))
         process_alive = process_id is not None and checker(process_id)
         if successor is None:
-            if process_alive:
+            if _active_role(state) == "orchestrator":
+                state["phaseState"] = "closed"
+                state["progress"] = _progress(
+                    None,
+                    "Roadmap complete; the coordinated run is ready to archive.",
+                )
+                state["updatedAt"] = _utc_now()
+                control_path = Path(state["controlPath"])
+                if control_path.exists():
+                    control_path.unlink()
+                atomic_write_json(state_file, state)
+            elif process_alive:
                 _request_close(state, disposition="abandon")
             else:
                 state["phaseState"] = "closed"
@@ -866,6 +1296,118 @@ def _create_launch(
     }
 
 
+def _create_orchestrator_launch(
+    *,
+    manifest: Mapping[str, Any],
+    manifest_path: Path,
+    state_path: Path,
+    state: Mapping[str, Any],
+    phase_id: str,
+    review: bool,
+) -> dict[str, str]:
+    phase = _phase_by_id(manifest, phase_id)
+    workspace = Path(
+        _required_string(manifest, "workspace", "phase manifest")
+    ).resolve()
+    master_document = _resolve_manifest_path(
+        manifest_path,
+        _required_string(manifest, "masterDocument", "phase manifest"),
+    )
+    phase_document = _resolve_manifest_path(
+        manifest_path,
+        _required_string(phase, "document", f"phase {phase_id}"),
+    )
+    attachments = [master_document, phase_document]
+    decision_journal = _coordinated_decision_journal_path(state)
+    if decision_journal.is_file():
+        attachments.append(decision_journal)
+    result_path = (
+        Path(state["runDirectory"]) / "results" / f"phase-{phase_id}.json"
+    )
+    if review:
+        if not result_path.is_file():
+            raise RunnerError(
+                f"phase {phase_id} result does not exist for orchestrator review"
+            )
+        attachments.append(result_path)
+    for attachment in attachments:
+        if not attachment.is_file():
+            raise RunnerError(f"orchestrator attachment does not exist: {attachment}")
+        try:
+            attachment.relative_to(workspace)
+        except ValueError as error:
+            raise RunnerError(
+                f"orchestrator attachment must be contained by workspace: {attachment}"
+            ) from error
+
+    launch_id = (
+        f"{_safe_name(str(state['roadmapId']))[:70]}-orchestrator-"
+        f"{phase_id[-20:]}-{uuid4().hex[:12]}"
+    )
+    session_directory = Path(state["runDirectory"]) / "sessions" / launch_id
+    session_directory.mkdir(parents=True, exist_ok=False)
+    request_path = session_directory / "launch-request.json"
+    session_status_path = session_directory / "session-status.json"
+    runner_path = (
+        Path(__file__).resolve().parents[1]
+        / "TurboPilotPhaseRunner"
+        / "phase-runner.py"
+    )
+    request = {
+        "contractVersion": SCHEMA_VERSION,
+        "launchId": launch_id,
+        "sessionLabel": (
+            f"{state['roadmapId']} Phase {phase_id}: "
+            + ("Review" if review else "Dispatch")
+        ),
+        "workspace": str(workspace),
+        "attachments": [str(path) for path in attachments],
+        "initialPrompt": _orchestrator_prompt(
+            roadmap_id=str(state["roadmapId"]),
+            phase_id=phase_id,
+            manifest_path=manifest_path,
+            state_path=state_path,
+            runner_path=runner_path,
+            review=review,
+        ),
+        "mode": ORCHESTRATOR_MODE,
+        "sessionStatusPath": str(session_status_path),
+        "sessionControlPath": state["controlPath"],
+    }
+    _validate_launch_request(request)
+    atomic_write_json(request_path, request)
+    return {
+        "phaseId": phase_id,
+        "launchId": launch_id,
+        "requestPath": str(request_path),
+        "sessionStatusPath": str(session_status_path),
+        "resultPath": str(result_path),
+    }
+
+
+def _begin_replacement(
+    state: dict[str, Any],
+    launch: Mapping[str, str],
+    process_id: int,
+    message: str,
+) -> None:
+    state["pendingReplacement"] = {
+        "commandId": f"replace-{uuid4().hex}",
+        "targetProcessId": process_id,
+        "targetLaunchId": state["activeLaunchId"],
+        "fromPhaseId": state["activePhaseId"],
+        "toPhaseId": launch["phaseId"],
+        "nextLaunchId": launch["launchId"],
+        "requestPath": launch["requestPath"],
+        "sessionStatusPath": launch["sessionStatusPath"],
+        "resultPath": launch["resultPath"],
+        "issuedAt": _utc_now(),
+    }
+    state["phaseState"] = "replacing"
+    state["progress"] = _progress(None, message)
+    state["updatedAt"] = _utc_now()
+
+
 def _activate_launch(
     state: dict[str, Any],
     launch: Mapping[str, str],
@@ -910,6 +1452,53 @@ def _initial_prompt(
     )
 
 
+def _orchestrator_prompt(
+    *,
+    roadmap_id: str,
+    phase_id: str,
+    manifest_path: Path,
+    state_path: Path,
+    runner_path: Path,
+    review: bool,
+) -> str:
+    shared = (
+        f"You are the orchestrator role for coordinated run {roadmap_id}. "
+        f"The active phase is {phase_id}. Read the attached master plan and phase "
+        f"document. The durable manifest is {manifest_path} and runner state is "
+        f"{state_path}. Do not implement product code, edit orchestration sidecars, "
+        "or start another TurboPilot process. Inspect repository evidence as needed. "
+        "Record exactly one transition decision with the bundled runner, then report "
+        "a concise user-facing rationale and stop. TurboPilot applies the decision "
+        "only after this turn is idle. "
+    )
+    decision = (
+        f'python "{runner_path}" decision --state "{state_path}" '
+    )
+    if not review:
+        return (
+            shared
+            + "Verify that the roadmap, active phase, workspace, and prerequisites "
+            "are ready. When ready, record dispatch with: "
+            + decision
+            + "--action dispatch. If a material decision is missing, ask the user "
+            "instead and do not record a decision until it is resolved."
+        )
+    return (
+        shared
+        + "The attached phase result is ready for review. Verify scope, acceptance "
+        "evidence, validation evidence, and relevant repository changes. Record one "
+        "of: "
+        + decision
+        + "--action advance; "
+        + decision
+        + '--action rework --instructions "<specific corrective findings>"; or '
+        + decision
+        + '--action rewind --phase <phase-id> --instructions "<authorized correction>". '
+        "Ask the user before recording a decision when review exposes a material "
+        "product choice."
+    )
+
+
 def _append_rework_instructions(launch: Mapping[str, str], instructions: str) -> None:
     request_path = Path(launch["requestPath"])
     request = _load_object(request_path, "corrective launch request")
@@ -919,6 +1508,37 @@ def _append_rework_instructions(launch: Mapping[str, str], instructions: str) ->
         "completely, remain within the active phase scope, rerun every listed validation "
         "command, and submit a superseding phase result. Do not advance the roadmap.\n\n"
         f"Orchestrator review findings:\n{instructions}"
+    )
+    _validate_launch_request(request)
+    atomic_write_json(request_path, request)
+
+
+def _append_resume_instructions(
+    launch: Mapping[str, str],
+    state: Mapping[str, Any],
+    previous_request: Mapping[str, Any] | None,
+) -> None:
+    request_path = Path(launch["requestPath"])
+    request = _load_object(request_path, "resumed launch request")
+    progress = state.get("progress")
+    progress_message = (
+        progress.get("message")
+        if isinstance(progress, dict) and isinstance(progress.get("message"), str)
+        else "No milestone was recorded."
+    )
+    if previous_request is not None:
+        previous_prompt = previous_request.get("initialPrompt")
+        previous_attachments = previous_request.get("attachments")
+        if isinstance(previous_prompt, str) and previous_prompt.strip():
+            request["initialPrompt"] = previous_prompt
+        if isinstance(previous_attachments, list):
+            request["attachments"] = list(previous_attachments)
+    request["initialPrompt"] = (
+        f"{request['initialPrompt']}\n\nThis coordinated run was suspended during "
+        f"Phase {state['activePhaseId']}. The last durable progress message was: "
+        f"{progress_message} Inspect the current workspace and orchestration state "
+        "before repeating work. Continue from the last verified milestone, rerun "
+        "required validation, and submit one durable phase result."
     )
     _validate_launch_request(request)
     atomic_write_json(request_path, request)
@@ -1188,6 +1808,105 @@ def _load_active_session_status(
     request = _load_object(Path(state["activeRequestPath"]), "active launch request")
     _validate_session_status(status, request)
     return status
+
+
+def _active_role(state: Mapping[str, Any]) -> str:
+    request_path = Path(str(state.get("activeRequestPath") or ""))
+    request = _load_optional_object(request_path, "active launch request")
+    return (
+        "orchestrator"
+        if request is not None and request.get("mode") == ORCHESTRATOR_MODE
+        else "executor"
+    )
+
+
+def _coordinated_decision_path(state: Mapping[str, Any]) -> Path:
+    return Path(_required_string(state, "runDirectory", "orchestration state")) / (
+        COORDINATED_DECISION_FILE
+    )
+
+
+def _coordinated_decision_journal_path(state: Mapping[str, Any]) -> Path:
+    return Path(_required_string(state, "runDirectory", "orchestration state")) / (
+        COORDINATED_DECISION_JOURNAL
+    )
+
+
+def _archive_coordinated_decision(
+    state: Mapping[str, Any],
+    decision: Mapping[str, Any],
+) -> None:
+    path = _coordinated_decision_journal_path(state)
+    if path.exists():
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                journal = json.load(stream)
+        except (UnicodeDecodeError, json.JSONDecodeError, OSError) as error:
+            raise RunnerError(
+                f"could not read orchestrator decision journal at {path}: {error}"
+            ) from error
+        if not isinstance(journal, list):
+            raise RunnerError("orchestrator decision journal must contain an array")
+    else:
+        journal = []
+    if any(
+        isinstance(item, dict)
+        and item.get("decisionId") == decision["decisionId"]
+        for item in journal
+    ):
+        return
+    journal.append(
+        {
+            **decision,
+            "appliedAt": _utc_now(),
+            "resultingPhaseId": state["activePhaseId"],
+            "resultingPhaseState": state["phaseState"],
+        }
+    )
+    atomic_write_json(path, journal)
+
+
+def _validate_coordinated_decision(
+    decision: Mapping[str, Any],
+    state: Mapping[str, Any],
+) -> None:
+    required = {
+        "contractVersion",
+        "decisionId",
+        "targetLaunchId",
+        "activePhaseId",
+        "action",
+        "instructions",
+        "targetPhaseId",
+        "createdAt",
+    }
+    if set(decision) != required:
+        raise RunnerError("orchestrator decision fields are invalid")
+    if decision["contractVersion"] != SCHEMA_VERSION:
+        raise RunnerError("orchestrator decision contractVersion must be '1.0'")
+    for key in ("decisionId", "targetLaunchId", "activePhaseId", "action", "createdAt"):
+        _required_string(decision, key, "orchestrator decision")
+    if decision["targetLaunchId"] != state["activeLaunchId"]:
+        raise RunnerError("orchestrator decision targets a stale role context")
+    if decision["activePhaseId"] != state["activePhaseId"]:
+        raise RunnerError("orchestrator decision targets another phase")
+    if decision["action"] not in COORDINATED_DECISION_ACTIONS:
+        raise RunnerError("orchestrator decision action is invalid")
+    instructions = decision["instructions"]
+    target_phase = decision["targetPhaseId"]
+    if instructions is not None and (
+        not isinstance(instructions, str) or not instructions.strip()
+    ):
+        raise RunnerError("orchestrator decision instructions are invalid")
+    if target_phase is not None and (
+        not isinstance(target_phase, str) or not _is_phase_id(target_phase)
+    ):
+        raise RunnerError("orchestrator decision targetPhaseId is invalid")
+    if decision["action"] in {"rework", "rewind"} and instructions is None:
+        raise RunnerError(f"{decision['action']} decision requires instructions")
+    if decision["action"] == "rewind" and target_phase is None:
+        raise RunnerError("rewind decision requires targetPhaseId")
+    _parse_timestamp(decision["createdAt"])
 
 
 def _classify(
@@ -1774,8 +2493,11 @@ def _state_response(
         "phaseState": state["phaseState"],
         "processId": state["processId"],
         "activeLaunchId": state["activeLaunchId"],
+        "activeRequestPath": state["activeRequestPath"],
+        "activeRole": _active_role(state),
         "sessionStatusPath": state["activeSessionStatusPath"],
         "resultPath": state["activeResultPath"],
+        "decisionPath": str(_coordinated_decision_path(state)),
         "completedPhases": list(state["completedPhases"]),
         "progress": dict(state["progress"]),
     }
@@ -1905,7 +2627,10 @@ def _windows_process_is_alive(process_id: int) -> bool:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run one TurboPilot executor process across sequential phase sessions."
+        description=(
+            "Run sequential TurboPilot phases in an external executor or one "
+            "attached coordinated session."
+        )
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -1916,6 +2641,23 @@ def _build_parser() -> argparse.ArgumentParser:
     start.add_argument("--manifest", required=True)
     start.add_argument("--exe", required=True)
     start.add_argument("--mode", default="phase-executor.agent")
+
+    attach = commands.add_parser(
+        "attach",
+        help="Create a coordinated run attached to the current TurboPilot process.",
+    )
+    attach.add_argument("--manifest", required=True)
+    attach.add_argument("--exe", required=True)
+    attach.add_argument("--process-id", required=True, type=int)
+    attach.add_argument("--run-id", required=True)
+    attach.add_argument("--mode", default="phase-executor.agent")
+
+    rebind = commands.add_parser(
+        "rebind",
+        help="Rebind a suspended coordinated run to the current process.",
+    )
+    rebind.add_argument("--state", required=True)
+    rebind.add_argument("--process-id", required=True, type=int)
 
     progress = commands.add_parser(
         "progress",
@@ -1931,6 +2673,35 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     complete.add_argument("--state", required=True)
     complete.add_argument("--result", required=True)
+
+    decision = commands.add_parser(
+        "decision",
+        help="Record one coordinated orchestrator transition decision.",
+    )
+    decision.add_argument("--state", required=True)
+    decision.add_argument(
+        "--action",
+        required=True,
+        choices=sorted(COORDINATED_DECISION_ACTIONS),
+    )
+    decision.add_argument("--instructions")
+    decision.add_argument("--phase")
+
+    apply_decision = commands.add_parser(
+        "apply-decision",
+        help="Apply the durable orchestrator decision after its turn is idle.",
+    )
+    apply_decision.add_argument("--state", required=True)
+    apply_decision.add_argument("--timeout", type=float, default=30.0)
+    apply_decision.add_argument("--poll-seconds", type=float, default=0.25)
+
+    review = commands.add_parser(
+        "review",
+        help="Replace an idle completed executor with an orchestrator review context.",
+    )
+    review.add_argument("--state", required=True)
+    review.add_argument("--timeout", type=float, default=30.0)
+    review.add_argument("--poll-seconds", type=float, default=0.25)
 
     status = commands.add_parser(
         "status",
@@ -1999,6 +2770,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arguments.exe,
                 arguments.mode,
             )
+        elif arguments.command == "attach":
+            value = attach_orchestration(
+                arguments.manifest,
+                arguments.exe,
+                arguments.process_id,
+                arguments.run_id,
+                arguments.mode,
+            )
+        elif arguments.command == "rebind":
+            value = rebind_attached_orchestration(
+                arguments.state,
+                arguments.process_id,
+            )
         elif arguments.command == "progress":
             value = update_progress(
                 arguments.state,
@@ -2008,6 +2792,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif arguments.command == "complete":
             path = complete_phase(arguments.state, arguments.result)
             value = {"resultPath": str(path)}
+        elif arguments.command == "decision":
+            value = record_coordinated_decision(
+                arguments.state,
+                arguments.action,
+                arguments.instructions,
+                arguments.phase,
+            )
+        elif arguments.command == "apply-decision":
+            value = apply_coordinated_decision(
+                arguments.state,
+                arguments.timeout,
+                arguments.poll_seconds,
+            )
+        elif arguments.command == "review":
+            value = enter_review(
+                arguments.state,
+                arguments.timeout,
+                arguments.poll_seconds,
+            )
         elif arguments.command == "status":
             value = inspect_orchestration(
                 arguments.state,

@@ -25,6 +25,7 @@ internal static class CoreChecks
 	public static async Task RunAsync()
 	{
 		CheckContextTiers();
+		await CheckOpenAiModelQueryAsync();
 		CheckConfiguration();
 		CheckBundledCustomizationDiscovery();
 		CheckCustomizationDiscovery();
@@ -43,6 +44,8 @@ internal static class CoreChecks
 		CheckWorkspaceChanges();
 		CheckSessionSnapshot();
 		CheckStorage();
+		CheckPhaseManifest();
+		CheckPhaseRunnerState();
 		await CheckExternalAssistantMessagesAsync();
 		await CheckTurnInterruptionDeadlineAsync();
 		await CheckQuestionsAsync();
@@ -221,6 +224,57 @@ internal static class CoreChecks
 		Check.Equal(1, fixedTier.Count, "A fixed-context provider exposes one option");
 		Check.True(fixedTier[0].Id.Length == 0 && fixedTier[0].ContextWindowTokens == 32768,
 			"Do not send an SDK context tier for a provider with no tier choice.");
+	}
+
+	private static async Task CheckOpenAiModelQueryAsync()
+	{
+		// A server that does not know the detailed parameter ignores it and
+		// answers with its plain payload.
+		await using (var provider = new LocalProvider())
+		{
+			var models = await ModelService.QueryOpenAiCompatibleAsync(provider.Endpoint, null);
+			Check.Equal(32768, models.Single(model => model.Id == "test-model").ContextWindowTokens,
+				"Read the plain payload of a server that ignores detailed=true.");
+		}
+
+		// NanoGPT answers the default route minimally and reports context
+		// windows only with detailed=true; paused entries it marks
+		// available:false are not models to offer.
+		await using (var provider = new LocalProvider { NanoGptModels = true })
+		{
+			var models = await ModelService.QueryOpenAiCompatibleAsync(provider.Endpoint, null);
+			Check.Equal(2, models.Count, "Exclude entries the service marks unavailable.");
+			Check.Equal(131072, models.Single(model => model.Id == "nano-model").ContextWindowTokens,
+				"Read the context window NanoGPT reports only with detailed=true.");
+			Check.Equal(262144, models.Single(model => model.Id == "nano-model-two").ContextWindowTokens,
+				"Read every advertised context window.");
+			var pricedModel = models.Single(model => model.Id == "nano-model");
+			Check.Equal(26.05m, pricedModel.EstimatedCostUsd,
+				"Estimate the fixed prompt/completion cost using NanoGPT pricing.");
+			Check.Equal("nano-model  ($26.05)", pricedModel.DisplayLabel,
+				"Append the formatted cost estimate to the model picker label.");
+			var unpricedModel = models.Single(model => model.Id == "nano-model-two");
+			Check.Equal(null, unpricedModel.EstimatedCostUsd,
+				"Leave estimated cost unset when pricing is absent.");
+			Check.Equal("nano-model-two", unpricedModel.DisplayLabel,
+				"Do not append cost text when pricing is absent.");
+		}
+
+		// A server may also reject the unknown parameter outright, with an
+		// HTTP error or with an error body; the plain route still decides.
+		await using (var provider = new LocalProvider { RejectDetailedModels = true })
+		{
+			var models = await ModelService.QueryOpenAiCompatibleAsync(provider.Endpoint, null);
+			Check.Equal(32768, models.Single(model => model.Id == "test-model").ContextWindowTokens,
+				"Fall back to the plain route when detailed=true is rejected with an HTTP error.");
+		}
+		await using (var provider = new LocalProvider { ErrorBodyDetailedModels = true })
+		{
+			var models = await ModelService.QueryOpenAiCompatibleAsync(provider.Endpoint, null);
+			Check.Equal(32768, models.Single(model => model.Id == "test-model").ContextWindowTokens,
+				"Fall back to the plain route when detailed=true answers an error body.");
+		}
+		Console.WriteLine("PASS BYOK model query asks for detailed models and falls back to the plain route");
 	}
 
 	private static void CheckBundledCustomizationDiscovery()
@@ -809,6 +863,10 @@ internal static class CoreChecks
 		Check.True(SlashCommands.Parse("  /HELP  ") is not null, "Commands ignore case and surrounding space.");
 		Check.True(SlashCommands.Parse("/attach notes.txt") is { } attach && attach.Argument == "notes.txt",
 			"Everything after the command is its argument.");
+		Check.True(
+			SlashCommands.Parse("/phase-run [file:phase-manifest.json]") is { } phaseRun
+			&& phaseRun.Argument == "[file:phase-manifest.json]",
+			"The coordinated-run command keeps its manifest reference.");
 
 		Check.True(SlashCommands.Parse("/nonesuch") is null, "An unknown command is an ordinary message.");
 		Check.True(SlashCommands.Parse("Look at /help in the docs") is null,
@@ -1384,7 +1442,30 @@ internal static class CoreChecks
 			WorkspaceFolder = workspace.Workspace, Model = "test-model", Mode = "Plan",
 			UseByok = true, ByokEndpoint = "http://127.0.0.1:5001/v1", ByokApiKey = "DO_NOT_PERSIST_FIXTURE_KEY",
 		};
+		var runCustomizations = new CustomizationLibrary();
+		var runInstruction = workspace.Write(
+			"workspace\\.github\\instructions\\run.instructions.md",
+			"Run snapshot.");
+		runCustomizations.Instructions[runInstruction] = new()
+		{
+			Name = "run",
+			FilePath = runInstruction,
+		};
 		var record = workspace.Store.Create("saved-123", options, "**You:** first\r\n");
+		record.CoordinatedRun = new CoordinatedRunRecord
+		{
+			ManifestPath = Path.Combine(workspace.Workspace, "phase-manifest.json"),
+			RoadmapId = "storage-roadmap",
+			StatePath = Path.Combine(workspace.Workspace, "orchestration-state.json"),
+			Profile = options,
+			ProfileCustomizations = runCustomizations,
+			Status = CoordinatedRunStatuses.Suspended,
+			ActivePhaseId = "02",
+			ActiveRole = "executor",
+			Checkpoint = "Implementation paused.",
+			PendingQuestion = "Choose the durable storage format.",
+			PendingQuestionRole = "executor",
+		};
 		workspace.Store.AppendTranscript(record.SessionId, "streamed answer\r\n");
 		record.Prompts.Add("first");
 		record.AicNano = 13_000_000_000;
@@ -1397,6 +1478,16 @@ internal static class CoreChecks
 		Check.Equal("first", loaded.Prompts.Single(), "Restore prompt history");
 		Check.Equal(13_000_000_000L, loaded.AicNano, "Restore credit usage");
 		Check.True(loaded.UsesApiKey, "Remember when resuming needs credentials without storing the credentials.");
+		Check.Equal("storage-roadmap", loaded.CoordinatedRun!.RoadmapId,
+			"Persist one coordinated-run identity with the logical session.");
+		Check.Equal(CoordinatedRunStatuses.Suspended, loaded.CoordinatedRun.Status,
+			"Persist coordinated-run suspension state.");
+		Check.Equal("Choose the durable storage format.", loaded.CoordinatedRun.PendingQuestion,
+			"Persist the unanswered coordinated-run question.");
+		Check.Equal(1, loaded.CoordinatedRun.ProfileCustomizations.Instructions.Count,
+			"Persist the coordinated run's customization snapshot.");
+		Check.True(loaded.DisplayLabel.Contains("[Suspended Phase 02]", StringComparison.Ordinal),
+			"Show coordinated-run state in Past Sessions.");
 		Check.Equal("**You:** first\r\nstreamed answer\r\n", workspace.Store.ReadTranscript(record.SessionId), "Restore exactly the saved transcript");
 		var savedPages = workspace.Store.ReadOutputPages(loaded);
 		Check.Equal(1, savedPages.Count, "A new saved transcript starts with one indexed output page.");
@@ -1471,6 +1562,113 @@ internal static class CoreChecks
 		workspace.Store.Save(duplicate);
 		Check.Equal(1, workspace.Store.ReadOutputPages(workspace.Store.Load(duplicate.SessionId)).Count,
 			"Ambiguous duplicate legacy prompts must use the lossless single-page fallback.");
+	}
+
+	private static void CheckPhaseManifest()
+	{
+		using var workspace = new TestWorkspace();
+		var master = workspace.Write("workspace\\plans\\master.md", "# Master");
+		var phase1 = workspace.Write("workspace\\plans\\phase-01.md", "# Phase 01");
+		var phase2 = workspace.Write("workspace\\plans\\phase-02.md", "# Phase 02");
+		var manifestPath = workspace.Write(
+			"workspace\\plans\\phase-manifest.json",
+			JsonSerializer.Serialize(new
+			{
+				schemaVersion = "1.0",
+				generatedAt = "2026-11-21T00:00:00Z",
+				roadmapId = "manifest-roadmap",
+				masterDocument = "master.md",
+				workspace = workspace.Workspace,
+				phases = new object[]
+				{
+					new
+					{
+						phaseId = "01",
+						phaseNumber = 1,
+						title = "First",
+						goal = "First goal",
+						predecessors = Array.Empty<string>(),
+						successor = "02",
+						document = "phase-01.md",
+					},
+					new
+					{
+						phaseId = "02",
+						phaseNumber = 2,
+						title = "Second",
+						goal = "Second goal",
+						predecessors = new[] { "01" },
+						successor = (string?)null,
+						document = "phase-02.md",
+					},
+				},
+			}));
+
+		var validated = PhaseManifestLoader.Load(manifestPath);
+		Check.Equal("manifest-roadmap", validated.Manifest.RoadmapId,
+			"Load the roadmap identity.");
+		Check.Equal(Path.GetFullPath(master), validated.MasterDocument,
+			"Resolve the master document relative to the manifest.");
+		Check.Equal(Path.GetFullPath(phase1), validated.PhaseDocuments["01"],
+			"Resolve the first phase document.");
+		Check.Equal(Path.GetFullPath(phase2), validated.PhaseDocuments["02"],
+			"Resolve the second phase document.");
+
+		var outside = workspace.Write(
+			"outside-manifest.json",
+			File.ReadAllText(manifestPath));
+		Check.Throws<InvalidDataException>(() => PhaseManifestLoader.Load(outside));
+	}
+
+	private static void CheckPhaseRunnerState()
+	{
+		using var workspace = new TestWorkspace();
+		var requestPath = workspace.Write(
+			"workspace\\run\\launch-request.json",
+			JsonSerializer.Serialize(new { mode = "phase-orchestrator.agent" }));
+		var runDirectory = Path.GetDirectoryName(requestPath)!;
+		var statePath = workspace.Write(
+			"workspace\\run\\orchestration-state.json",
+			JsonSerializer.Serialize(new
+			{
+				schemaVersion = "1.0",
+				roadmapId = "state-roadmap",
+				manifestPath = Path.Combine(workspace.Workspace, "phase-manifest.json"),
+				executablePath = "TurboPilot.exe",
+				runDirectory,
+				controlPath = Path.Combine(runDirectory, "session-control.json"),
+				mode = "phase-executor.agent",
+				processId = Environment.ProcessId,
+				activePhaseId = "03",
+				activeLaunchId = "launch-03",
+				activeRequestPath = requestPath,
+				activeSessionStatusPath = Path.Combine(runDirectory, "session-status.json"),
+				activeResultPath = Path.Combine(runDirectory, "phase-03.json"),
+				phaseState = "completed",
+				completedPhases = new[] { "01", "02" },
+				progress = new
+				{
+					task = (string?)null,
+					message = "Ready for review.",
+					updatedAt = "2026-11-21T00:00:00Z",
+				},
+				pendingReplacement = (object?)null,
+				closeCommandId = (string?)null,
+				createdAt = "2026-11-21T00:00:00Z",
+				updatedAt = "2026-11-21T00:00:00Z",
+			}));
+		var client = new PhaseRunnerClient(
+			runnerPath: Path.Combine(workspace.Root, "runner.py"),
+			executablePath: Path.Combine(workspace.Root, "TurboPilot.exe"));
+		var state = client.ReadState(statePath);
+
+		Check.Equal("state-roadmap", state.RoadmapId, "Read coordinated runner identity.");
+		Check.Equal("03", state.ActivePhaseId, "Read the active coordinated phase.");
+		Check.Equal("orchestrator", state.ActiveRole, "Resolve role from the active request.");
+		Check.Equal(
+			Path.Combine(runDirectory, "orchestrator-decision.json"),
+			state.DecisionPath,
+			"Resolve the coordinated decision sidecar.");
 	}
 
 	private static async Task CheckQuestionsAsync()

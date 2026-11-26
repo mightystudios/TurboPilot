@@ -94,7 +94,7 @@ Choose **Session > Begin Session** before connecting, or **Session > Change Sess
 | **Copilot CLI** | You want models available through an authenticated GitHub Copilot CLI profile. |
 | **BYOK** | You have an OpenAI-compatible endpoint such as Lemonade, Ollama, vLLM, llama.cpp, or Foundry Local. |
 
-For BYOK, enter the host or IP, port, API base path, and optional key. A scheme entered with the host is honored; otherwise TurboPilot uses HTTP. Choose **Query Service** to refresh the model list after changing service details.
+For BYOK, enter the host or IP, and optionally the port, API base path, and key. A scheme entered with the host is honored; otherwise TurboPilot uses HTTP. Leave the port empty to use the scheme's default port, and leave the API path empty to use the URL exactly as given. Choose **Query Service** to refresh the model list after changing service details.
 
 ### Session options
 
@@ -172,6 +172,11 @@ When replacing a session, resetting context, viewing or resuming another session
 - **Abandon** skips summarization and deletes that session's saved files.
 - **Cancel** leaves the session running.
 
+A coordinated run is different: **Pause Coordinated Run** preserves its one
+Past Sessions entry and closes only the active role context. Closing TurboPilot
+also suspends the run. Resuming reconstructs the recorded orchestrator or
+implementor role from the durable checkpoint and current workspace.
+
 ### Past Sessions
 
 **Session > Past Sessions** searches saved sessions by summary, workspace, prompt, or ID.
@@ -212,13 +217,42 @@ The helper script is created at `%LOCALAPPDATA%\TurboPilot\scripts\scripts.ps1` 
 
 ## Built-in phased work
 
-Published builds include three coordinated modes:
+Published builds include three phased-work agents:
 
 - **phase-planner.agent** writes a master roadmap and self-contained phase plans.
-- **phase-orchestrator.agent** manages one TurboPilot executor process through that roadmap.
+- **phase-orchestrator.agent** reviews evidence and controls phase transitions.
 - **phase-executor.agent** implements and verifies one selected phase, then stops.
 
 These items appear as built-in customizations and can be disabled individually.
+
+After the planner creates a validated `phase-manifest.json`:
+
+1. Keep the planning session open and idle.
+2. Choose **Session > Begin Coordinated Run**, or enter
+   `/phase-run [file:phase-manifest.json]`.
+3. Select the manifest and confirm the detected roadmap, workspace, and current
+   model profile.
+4. Choose **Start**.
+
+The current session becomes one coordinated Past Sessions entry. TurboPilot
+alternates fresh role contexts using the same provider, model, context tier,
+reasoning effort, permissions, and customization snapshot:
+
+```text
+ORCHESTRATOR | Phase 01 dispatch
+IMPLEMENTOR  | Phase 01 execution
+ORCHESTRATOR | Phase 01 review
+```
+
+The visible timeline is retained across resets, but it is not copied wholesale
+into the next model context. Plans, progress, decisions, results, and validation
+evidence are stored in durable sidecars. The orchestrator may advance, request
+same-phase rework, rewind an earlier phase, or ask the user for a material
+decision.
+
+Choose **Session > Pause Coordinated Run** before changing sessions or context.
+If a run was interrupted during active work, resume reconciles its recorded
+progress with current workspace changes before continuing.
 
 ## Storage and privacy
 

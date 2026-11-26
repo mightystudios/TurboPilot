@@ -70,6 +70,7 @@ class CustomizationTests(unittest.TestCase):
             set(contracts),
             {
                 "launch-request.schema.json",
+                "orchestrator-decision.schema.json",
                 "orchestration-state.schema.json",
                 "phase-manifest.schema.json",
                 "phase-result.schema.json",

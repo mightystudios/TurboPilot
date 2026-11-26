@@ -13,9 +13,14 @@ The workspace has three roles:
 3. **TurboPilot Phase Executor** implements exactly one attached phase and then
    stops.
 
-The orchestrator starts one TurboPilot process. Each phase transition uses
-TurboPilot's native `replace` control command, which creates a fresh SDK session
-in the same process and window. It does not launch another TurboPilot instance.
+The workflow supports two hosts:
+
+- The original external orchestrator starts one TurboPilot executor process.
+- A TurboPilot coordinated run attaches the current process and alternates
+  orchestrator and executor contexts inside one logical saved session.
+
+Each role transition uses TurboPilot's native `replace` control command, which
+creates a fresh SDK session in the same process and window.
 
 ## Contents
 
@@ -77,6 +82,44 @@ decisions before execution and records exact tasks, acceptance criteria, and
 validation commands.
 
 ## Run the Roadmap
+
+### Coordinated TurboPilot run
+
+The desktop application invokes these commands. They are documented here for
+diagnostics and contract testing, not as the normal user setup path.
+
+Create runner state attached to an existing TurboPilot process:
+
+```powershell
+python "$env:TURBOPILOT_SESSION_TOOLS\src\TurboPilotPhaseRunner\phase-runner.py" attach --manifest "C:\work\plans\phase-manifest.json" --exe "$env:TURBOPILOT_EXECUTABLE" --process-id 1234 --run-id "saved-session-id"
+```
+
+The orchestrator records one durable decision without replacing its own active
+turn:
+
+```powershell
+python "$env:TURBOPILOT_SESSION_TOOLS\src\TurboPilotPhaseRunner\phase-runner.py" decision --state "C:\path\orchestration-state.json" --action advance
+```
+
+After that turn becomes idle, TurboPilot applies the decision:
+
+```powershell
+python "$env:TURBOPILOT_SESSION_TOOLS\src\TurboPilotPhaseRunner\phase-runner.py" apply-decision --state "C:\path\orchestration-state.json"
+```
+
+When an executor submits its result, TurboPilot opens a fresh review context:
+
+```powershell
+python "$env:TURBOPILOT_SESSION_TOOLS\src\TurboPilotPhaseRunner\phase-runner.py" review --state "C:\path\orchestration-state.json"
+```
+
+A suspended run binds its durable state to the new application process:
+
+```powershell
+python "$env:TURBOPILOT_SESSION_TOOLS\src\TurboPilotPhaseRunner\phase-runner.py" rebind --state "C:\path\orchestration-state.json" --process-id 5678
+```
+
+### External orchestrator
 
 Start the first phase once:
 
@@ -181,6 +224,8 @@ The orchestrator alone advances the roadmap.
 | `session-status.json` | TurboPilot | Session lifecycle, heartbeat, and control acknowledgement |
 | `session-control.json` | Phase runner | Single targeted `continue`, `replace`, or `close` command |
 | `phase-XX.json` | Phase runner | Durable acceptance and validation evidence |
+| `orchestrator-decision.json` | Orchestrator | One transition proposal waiting for the coordinated host to apply |
+| `orchestrator-decisions.json` | Phase runner | Applied transition journal loaded by later orchestrator contexts |
 
 ## Tests
 

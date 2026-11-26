@@ -1,0 +1,59 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"title": "Coordinated Orchestrator Decision",
+	"description": "One durable role transition proposed by an orchestrator and applied by TurboPilot after the turn is idle.",
+	"type": "object",
+	"additionalProperties": false,
+	"required": [
+		"contractVersion",
+		"decisionId",
+		"targetLaunchId",
+		"activePhaseId",
+		"action",
+		"instructions",
+		"targetPhaseId",
+		"createdAt"
+	],
+	"properties": {
+		"contractVersion": {
+			"const": "1.0"
+		},
+		"decisionId": {
+			"type": "string",
+			"minLength": 1
+		},
+		"targetLaunchId": {
+			"type": "string",
+			"minLength": 1
+		},
+		"activePhaseId": {
+			"type": "string",
+			"pattern": "^[0-9]{2,}$"
+		},
+		"action": {
+			"enum": [
+				"dispatch",
+				"advance",
+				"rework",
+				"rewind"
+			]
+		},
+		"instructions": {
+			"type": [
+				"string",
+				"null"
+			]
+		},
+		"targetPhaseId": {
+			"type": [
+				"string",
+				"null"
+			],
+			"pattern": "^[0-9]{2,}$"
+		},
+		"createdAt": {
+			"type": "string",
+			"format": "date-time"
+		}
+	}
+}

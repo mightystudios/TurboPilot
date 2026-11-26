@@ -69,6 +69,12 @@ public sealed class SessionRecord
 	public bool BootstrapPending { get; set; }
 
 	/// <summary>
+	/// Coordinated-run metadata when this history entry owns phased work.
+	/// Null for ordinary chat sessions.
+	/// </summary>
+	public CoordinatedRunRecord? CoordinatedRun { get; set; }
+
+	/// <summary>
 	/// The one sentence a row may show, or nothing. The check is repeated
 	/// here rather than trusted from the file: a record written before
 	/// the distiller was corrected can hold a fragment, and a stored
@@ -101,9 +107,23 @@ public sealed class SessionRecord
 				: !string.IsNullOrWhiteSpace(Description) ? Rendering.ShortText.Clip(Description, 96)
 				: Rendering.ShortText.SessionId(SessionId, 24);
 			var workspace = Rendering.ShortText.Workspace(Options.WorkspaceFolder);
-			return $"{UpdatedAt.ToLocalTime():g} | {(workspace.Length == 0 ? "no workspace" : workspace)} | {said}";
+			var run = CoordinatedRun is { } coordinated
+				? $"[{RunStatusLabel(coordinated)} Phase {coordinated.ActivePhaseId}] "
+				: "";
+			return $"{UpdatedAt.ToLocalTime():g} | {run}"
+				+ $"{(workspace.Length == 0 ? "no workspace" : workspace)} | {said}";
 		}
 	}
+
+	private static string RunStatusLabel(CoordinatedRunRecord run) => run.Status switch
+	{
+		CoordinatedRunStatuses.Completed => "Completed",
+		CoordinatedRunStatuses.Suspended => "Suspended",
+		CoordinatedRunStatuses.RecoveryRequired => "Recovery",
+		CoordinatedRunStatuses.Failed => "Failed",
+		CoordinatedRunStatuses.Canceled => "Canceled",
+		_ => run.ActiveRole == "orchestrator" ? "Orchestrating" : "Implementing",
+	};
 }
 
 public sealed class SessionStore
@@ -162,6 +182,18 @@ public sealed class SessionStore
 			?? throw new InvalidDataException($"Session '{sessionId}' has no metadata.");
 		if (record.SessionId != sessionId || record.Options is null || record.Prompts is null)
 			throw new InvalidDataException($"Session '{sessionId}' has invalid metadata.");
+		if (record.CoordinatedRun is { } run
+			&& (!CoordinatedRunStatuses.IsValid(run.Status)
+				|| string.IsNullOrWhiteSpace(run.ManifestPath)
+				|| string.IsNullOrWhiteSpace(run.StatePath)
+				|| string.IsNullOrWhiteSpace(run.RoadmapId)
+				|| string.IsNullOrWhiteSpace(run.ActivePhaseId)
+				|| run.Profile is null
+				|| run.ProfileCustomizations is null))
+		{
+			throw new InvalidDataException(
+				$"Session '{sessionId}' has invalid coordinated-run metadata.");
+		}
 		return record;
 	}
 

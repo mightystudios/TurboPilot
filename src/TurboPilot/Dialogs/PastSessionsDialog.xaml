@@ -15,7 +15,7 @@
 	     content out under the right-hand frame, and the button row is
 	     where that lands. -->
 	<StackPanel Margin="10" Width="860">
-		<Label Content="Find by session ID, workspace, summary, or prompt"/>
+		<Label Content="Find by session ID, roadmap, workspace, summary, or prompt"/>
 		<TextBox x:Name="textSearch" TextChanged="OnSearchChanged" Margin="0,4,0,8"/>
 		<!-- Extended selection so a run of old sessions can be cleared in
 		     one pass. Resume and View still need exactly one row; only
