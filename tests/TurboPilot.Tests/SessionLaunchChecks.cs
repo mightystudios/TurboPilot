@@ -193,6 +193,17 @@ internal static class SessionLaunchChecks
 			&& parsedClose.SessionDisposition == SessionDisposition.SummarizeAndStore,
 			"Resolve a close command and its explicit disposition.");
 
+		var transcriptClose = close with
+		{
+			CommandId = "close-transcript",
+			Disposition = SessionControlDispositions.TranscriptOnly,
+		};
+		var parsedTranscriptClose = SessionControlCommandLoader.Parse(
+			JsonSerializer.Serialize(transcriptClose, SessionLaunchRequest.JsonOptions));
+		Check.True(parsedTranscriptClose.Disposition == SessionControlDispositions.TranscriptOnly
+			&& parsedTranscriptClose.SessionDisposition == SessionDisposition.TranscriptOnly,
+			"Resolve a transcript-only close command for a failed service.");
+
 		var continuationAttachment = workspace.Write(
 			"workspace\\requests\\continuation.md",
 			"CONTINUATION_ATTACHMENT_SENTINEL");
@@ -449,6 +460,7 @@ internal static class SessionLaunchChecks
 		{
 			SessionControlDispositions.Abandon,
 			SessionControlDispositions.SummarizeAndStore,
+			SessionControlDispositions.TranscriptOnly,
 		}), "Advertise every session control disposition.");
 		var states = root.GetProperty("sessionStates").EnumerateArray()
 			.Select(item => item.GetString()).ToHashSet(StringComparer.Ordinal);

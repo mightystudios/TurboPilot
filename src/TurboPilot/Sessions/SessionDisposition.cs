@@ -19,6 +19,15 @@ public enum SessionDisposition
 	SummarizeAndStore,
 
 	/// <summary>
+	/// Retain the session and its saved transcripts without asking the
+	/// model for an archive label. Used when the service is unavailable or
+	/// spent, so nothing can be asked of it. A resume of such a session
+	/// rebuilds its context from the saved transcript rather than from a
+	/// provider session.
+	/// </summary>
+	TranscriptOnly,
+
+	/// <summary>
 	/// Skip archive summarization and delete the session's saved history.
 	/// </summary>
 	Abandon,

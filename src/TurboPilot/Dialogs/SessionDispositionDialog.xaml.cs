@@ -33,6 +33,9 @@ public partial class SessionDispositionDialog : TurbolandFloatingDialog
 			{
 				Text = context + "\r\n\r\n"
 					+ "Summarize and Store creates a short summary and keeps the history in Past Sessions.\r\n\r\n"
+					+ "Save Transcript keeps the history with its saved transcript but asks the model for nothing, "
+					+ "for when the service is unavailable or over its cost limit. Resuming such a session "
+					+ "rebuilds its context from the transcript.\r\n\r\n"
 					+ "Abandon skips summarization and deletes the saved history."
 			}
 		};
@@ -43,6 +46,12 @@ public partial class SessionDispositionDialog : TurbolandFloatingDialog
 	private void OnStore(object sender, RoutedEventArgs e)
 	{
 		_selection = SessionDisposition.SummarizeAndStore;
+		Close(true);
+	}
+
+	private void OnTranscript(object sender, RoutedEventArgs e)
+	{
+		_selection = SessionDisposition.TranscriptOnly;
 		Close(true);
 	}
 

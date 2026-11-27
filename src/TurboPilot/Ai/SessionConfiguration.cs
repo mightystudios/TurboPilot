@@ -17,7 +17,7 @@ internal static class SessionConfiguration
 		new("max", "Max"),
 	];
 
-	public static void Apply(SessionConfigBase config, ChatSessionOptions options, string? applicationInstructionsPath = null)
+	public static void Apply(SessionConfigBase config, ChatSessionOptions options, string? applicationInstructionsPath = null, string? providerSessionId = null)
 	{
 		config.Model = string.IsNullOrWhiteSpace(options.Model) ? null : options.Model;
 #pragma warning disable GHCP001
@@ -120,6 +120,14 @@ internal static class SessionConfiguration
 				ApiKey = string.IsNullOrWhiteSpace(options.ByokApiKey) ? "local" : options.ByokApiKey.Trim(),
 				ModelId = options.Model,
 				MaxPromptTokens = options.ContextWindowTokens > 0 ? options.ContextWindowTokens : null,
+				// Stable per-session header so cluster load balancers can pin a
+				// session to one node instead of hashing every client by IP.
+				Headers = new Dictionary<string, string>
+				{
+					["X-Session-Id"] = !string.IsNullOrWhiteSpace(providerSessionId)
+						? providerSessionId
+						: (config as SessionConfig)?.SessionId ?? Guid.NewGuid().ToString("N"),
+				},
 			};
 		}
 	}

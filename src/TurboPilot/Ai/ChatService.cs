@@ -241,6 +241,17 @@ public sealed partial class ChatService : IAsyncDisposable
 	public Task ResumeAsync(string sessionId, ChatSessionOptions options, CancellationToken cancellationToken = default) =>
 		ConnectAsync(options, sessionId, resumeProvider: true, cancellationToken);
 
+	/// <summary>
+	/// Reopens a saved session that ended with its transcript alone onto a
+	/// fresh runtime context. The provider session it ran on may be gone
+	/// or half-written, since the service was already failing when the
+	/// session ended, so nothing is asked of it: the saved transcript is
+	/// restored to the window and carried to the model as restart
+	/// context. See <see cref="TranscriptBootstrap"/>.
+	/// </summary>
+	public Task ResumeFromTranscriptAsync(string sessionId, ChatSessionOptions options, CancellationToken cancellationToken = default) =>
+		ConnectAsync(options, sessionId, resumeProvider: false, cancellationToken);
+
 	internal Task StartManagedEpochAsync(
 		string sessionId,
 		ChatSessionOptions options,
@@ -291,6 +302,11 @@ public sealed partial class ChatService : IAsyncDisposable
 			if (historySessionId is not null)
 			{
 				_record = _store.Load(historySessionId);
+				// A session reopened onto a fresh runtime context has a
+				// provider ID of its own; reconnect to the runtime that
+				// holds the newest work rather than the one that started it.
+				if (resumeProvider && !string.IsNullOrWhiteSpace(_record.ProviderSessionId))
+					_providerSessionId = _record.ProviderSessionId;
 				var pages = _store.ReadOutputPages(_record);
 				var transcript = string.Concat(pages.Select(page => page.Raw));
 				var rendered = string.Concat(pages.Select(page => page.Rendered));
@@ -319,7 +335,7 @@ public sealed partial class ChatService : IAsyncDisposable
 			SessionConfigBase config = !resumeProvider
 				? new SessionConfig { SessionId = _providerSessionId }
 				: new ResumeSessionConfig { ContinuePendingWork = false };
-			SessionConfiguration.Apply(config, _options, _applicationInstructionsPath);
+			SessionConfiguration.Apply(config, _options, _applicationInstructionsPath, _providerSessionId);
 			config.OnPermissionRequest = HandlePermissionRequestAsync;
 			config.OnUserInputRequest = HandleUserInputRequestAsync;
 			config.OnExitPlanModeRequest = HandleExitPlanModeRequestAsync;
@@ -359,6 +375,7 @@ public sealed partial class ChatService : IAsyncDisposable
 				}
 				_historyActive = true;
 				_record.Options = _options;
+				_record.ProviderSessionId = _providerSessionId;
 				// What the session is actually running with, kept so a resume
 				// can be given the same lists and grants rather than whatever
 				// the application holds whenever the resume happens.
@@ -2162,11 +2179,7 @@ public sealed partial class ChatService : IAsyncDisposable
 			string[] requests;
 			lock (_sync)
 			{
-				// Requests carried into this session come first, so a chain of restarts keeps the original opening request.
-				var all = new List<string>(_record?.Bootstrap?.RecentRequests ?? []);
-				all.AddRange(_record?.Requests ?? []);
-				IEnumerable<string> chosen = all.Count <= HandoffRecentRequests + 1 ? all : [all[0], .. all.TakeLast(HandoffRecentRequests)];
-				requests = chosen.Select(request => request.Length > HandoffRequestChars ? request[..HandoffRequestChars] + " [...]" : request).ToArray();
+				requests = HandoffRequests(_record);
 			}
 			return string.IsNullOrWhiteSpace(summary) && requests.Length == 0 ? null
 				: new SummaryBootstrap(SessionId, _options.WorkspaceFolder, summary) { RecentRequests = requests };
@@ -2183,6 +2196,53 @@ public sealed partial class ChatService : IAsyncDisposable
 		var start = text.IndexOf("<summary>", StringComparison.OrdinalIgnoreCase);
 		var end = text.LastIndexOf("</summary>", StringComparison.OrdinalIgnoreCase);
 		return (start >= 0 && end > start ? text[(start + "<summary>".Length)..end] : text).Trim();
+	}
+
+	// Requests carried into this session come first, so a chain of restarts keeps the original opening request.
+	private static string[] HandoffRequests(SessionRecord? record)
+	{
+		var all = new List<string>(record?.Bootstrap?.RecentRequests ?? []);
+		all.AddRange(record?.Requests ?? []);
+		IEnumerable<string> chosen = all.Count <= HandoffRecentRequests + 1 ? all : [all[0], .. all.TakeLast(HandoffRecentRequests)];
+		return chosen.Select(request => request.Length > HandoffRequestChars ? request[..HandoffRequestChars] + " [...]" : request).ToArray();
+	}
+
+	/// <summary>
+	/// How much of a saved transcript is carried into a session resumed
+	/// from it. The tail holds the most recent work, which is what a
+	/// continuation needs most; the bound keeps a months-long transcript
+	/// from spending the new session's whole context before it starts.
+	/// </summary>
+	internal const int TranscriptHandoffChars = 12000;
+	internal const string TranscriptOmitted = "[... earlier transcript omitted ...]";
+
+	/// <summary>
+	/// The restart context for a session that ended with its transcript
+	/// alone. No model ever summarized it, so the transcript itself is
+	/// the record: its tail is carried as the summary and the user's own
+	/// requests are quoted exactly, the same way a hand-off carries
+	/// them. Returns null when the saved session holds nothing a
+	/// continuation could use.
+	/// </summary>
+	internal static SummaryBootstrap? TranscriptBootstrap(SessionRecord record, string transcript)
+	{
+		var workspace = record.Options.WorkspaceFolder;
+		if (string.IsNullOrWhiteSpace(workspace))
+			return null;
+		var requests = HandoffRequests(record);
+		var tail = transcript.Trim();
+		if (tail.Length > TranscriptHandoffChars)
+			tail = TranscriptOmitted + "\r\n" + tail[^TranscriptHandoffChars..];
+		if (tail.Length == 0 && requests.Length == 0)
+			return null;
+		var summary = tail.Length == 0
+			? "The previous session ended with only its saved transcript and no model summary; nothing of its output was kept."
+			: "The previous session ended with only its saved transcript and no model summary. "
+				+ "The tail of that transcript follows; what it reports was not verified here.\r\n" + tail;
+		return new SummaryBootstrap(record.SessionId, workspace, summary)
+		{
+			RecentRequests = requests,
+		};
 	}
 
 	/// <summary>
@@ -2340,6 +2400,9 @@ public sealed partial class ChatService : IAsyncDisposable
 			{
 				record.Summary = sentence;
 				record.SummaryRequests = record.Requests.Count;
+				// A model has now spoken for this session; it is no longer
+				// one whose only record is its transcript.
+				record.TranscriptOnly = false;
 				_store.Save(record);
 			}
 			return sentence;
@@ -2354,6 +2417,35 @@ public sealed partial class ChatService : IAsyncDisposable
 			// written is worth saying once and is not worth stopping for.
 			ErrorReceived?.Invoke("Could not summarize the session for the archive: " + ex.Message);
 			return null;
+		}
+	}
+
+	/// <summary>
+	/// Marks the saved session as ended with its transcripts alone: no
+	/// archive label was asked of the model, so a resume rebuilds the
+	/// runtime context from the transcript rather than reconnecting to a
+	/// provider session that the failing service may have left behind.
+	/// The transcripts themselves are already persisted as the session
+	/// ran; this only records how the session ended.
+	/// </summary>
+	public void MarkTranscriptOnly()
+	{
+		lock (_sync)
+		{
+			if (_record is not { } record)
+				return;
+			record.TranscriptOnly = true;
+			try
+			{
+				_store.Save(record);
+			}
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+			{
+				// The session ends either way; a flag that could not be
+				// written leaves the transcripts saved, only without the
+				// note that a resume should rebuild from them.
+				ErrorReceived?.Invoke("The session was saved, but not marked as transcript-only: " + ex.Message);
+			}
 		}
 	}
 

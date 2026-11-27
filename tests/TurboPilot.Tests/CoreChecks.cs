@@ -37,6 +37,7 @@ internal static class CoreChecks
 		CheckWorkspaceReadme();
 		CheckShortText();
 		CheckArchiveLine();
+		CheckTranscriptBootstrap();
 		CheckSlashCommands();
 		CheckBackgroundTaskDiagnostics();
 		CheckPromptReferences();
@@ -1394,6 +1395,53 @@ internal static class CoreChecks
 			Check.True(line.Length == 0 || ChatService.ArchiveLine(line) == line,
 				"A stored label must survive being distilled again: " + line);
 		}
+	}
+
+	/// <summary>
+	/// The restart context for a session that ended with its transcript
+	/// alone. No model summarized it, so the transcript is what a
+	/// continuation gets: its tail within a bound, the user's own
+	/// requests quoted, and nothing at all when the saved session holds
+	/// nothing usable.
+	/// </summary>
+	private static void CheckTranscriptBootstrap()
+	{
+		var options = new ChatSessionOptions { WorkspaceFolder = @"D:\dev\work\site", Model = "test-model" };
+		var record = new SessionRecord { SessionId = "t-1", Options = options };
+		record.Requests.AddRange(["Fix the parser.", "Add tests for it."]);
+
+		var bootstrap = ChatService.TranscriptBootstrap(record, "You: Fix the parser.\r\nParser fixed and building.")
+			?? throw new InvalidOperationException("A saved transcript must carry a continuation.");
+		Check.Equal("t-1", bootstrap.SourceSessionId, "Name the session the transcript came from");
+		Check.Equal(@"D:\dev\work\site", bootstrap.Workspace, "Transcript context belongs to the saved workspace");
+		Check.True(bootstrap.Summary.Contains("Parser fixed and building"),
+			"The transcript tail is the context: " + bootstrap.Summary);
+		Check.True(bootstrap.Summary.Contains("no model summary"),
+			"The model must be told the context is a raw transcript, not a summary");
+		Check.Equal(2, bootstrap.RecentRequests.Count, "Carry the user's own requests exactly");
+		Check.Equal("Fix the parser.", bootstrap.RecentRequests[0], "Keep the opening request first");
+
+		var huge = ChatService.TranscriptBootstrap(record, new string('3', 2000) + new string('7', ChatService.TranscriptHandoffChars + 8000))
+			?? throw new InvalidOperationException("A long transcript still carries its tail.");
+		Check.True(huge.Summary.Contains(ChatService.TranscriptOmitted),
+			"An omitted earlier part is said, not silently dropped");
+		Check.True(huge.Summary.Contains('7') && !huge.Summary.Contains('3'),
+			"The tail survives the cut and the earlier part does not");
+		Check.True(huge.Summary.Length <= ChatService.TranscriptHandoffChars + 400,
+			"A resumed session must not spend its whole context before it starts");
+
+		var nothing = ChatService.TranscriptBootstrap(
+			new SessionRecord { SessionId = "t-2", Options = options }, "   ");
+		Check.True(nothing is null, "A saved session with no transcript and no requests carries nothing");
+
+		var requestsOnly = ChatService.TranscriptBootstrap(record, "")
+			?? throw new InvalidOperationException("Requests alone are worth carrying.");
+		Check.True(requestsOnly.Summary.Length > 0 && !requestsOnly.Summary.Contains("follows"),
+			"With no transcript kept, the summary says so without promising one");
+
+		Check.True(ChatService.TranscriptBootstrap(
+			new SessionRecord { SessionId = "t-3", Options = new ChatSessionOptions() }, "text") is null,
+			"A session without a workspace cannot be resumed with context");
 	}
 
 	/// <summary>

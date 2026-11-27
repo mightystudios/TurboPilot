@@ -19,14 +19,17 @@ internal static class SessionControlDispositions
 {
 	public const string Abandon = "abandon";
 	public const string SummarizeAndStore = "summarize_and_store";
+	public const string TranscriptOnly = "transcript_only";
 
 	internal static bool IsValid(string disposition) =>
-		disposition is Abandon or SummarizeAndStore;
+		disposition is Abandon or SummarizeAndStore or TranscriptOnly;
 
 	internal static SessionDisposition ToSessionDisposition(string disposition) =>
 		disposition == SummarizeAndStore
 			? SessionDisposition.SummarizeAndStore
-			: SessionDisposition.Abandon;
+			: disposition == TranscriptOnly
+				? SessionDisposition.TranscriptOnly
+				: SessionDisposition.Abandon;
 }
 
 internal static class SessionControlCommandStates

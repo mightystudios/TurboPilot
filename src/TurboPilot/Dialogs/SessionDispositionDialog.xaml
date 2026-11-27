@@ -23,6 +23,9 @@
 			<Button x:Name="buttonStore" Content="Summarize and Store"
 					IsDefault="True" Click="OnStore"
 					Margin="{DynamicResource Turboland.Size.ButtonStripMargin}"/>
+			<Button x:Name="buttonTranscript" Content="Save Transcript"
+					Click="OnTranscript"
+					Margin="{DynamicResource Turboland.Size.ButtonStripMargin}"/>
 			<Button x:Name="buttonAbandon" Content="Abandon"
 					Click="OnAbandon" Style="{StaticResource DangerButton}"
 					Margin="{DynamicResource Turboland.Size.ButtonStripMargin}"/>

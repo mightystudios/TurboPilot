@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -40,7 +41,34 @@ PHASE_STATES = {
     "closed",
     "failed",
 }
-CONTROL_DISPOSITIONS = {"abandon", "summarize_and_store"}
+CONTROL_DISPOSITIONS = {"abandon", "summarize_and_store", "transcript_only"}
+TRANSCRIPT_ONLY_DISPOSITION = "transcript_only"
+# HTTP codes and phrases that mean the service itself refused the session:
+# authentication, billing, quota, rate limit, or availability. A close after
+# such a failure cannot ask that service for an archive summary, so the
+# runner saves the transcript alone instead.
+SERVICE_ACCESS_ERROR_CODES = (
+    "401", "402", "403", "407", "429", "500", "502", "503", "504", "529",
+)
+SERVICE_ACCESS_ERROR_PHRASES = (
+    "unauthorized",
+    "forbidden",
+    "payment required",
+    "insufficient_quota",
+    "insufficient quota",
+    "quota exceeded",
+    "rate limit",
+    "too many requests",
+    "spend limit",
+    "cost limit",
+    "billing",
+    "out of credits",
+    "invalid api key",
+    "service unavailable",
+    "connection refused",
+    "could not connect",
+    "network error",
+)
 REPLACEMENT_READY_STATES = {"connecting", "running", "waiting_user", "idle"}
 MAXIMUM_CONTINUATION_PROMPT_CHARACTERS = 32 * 1024
 MAXIMUM_CONTINUATION_ATTACHMENTS = 32
@@ -1590,19 +1618,54 @@ def _is_retryable_rework_failure(state: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_service_access_error(value: object) -> bool:
+    text = str(value or "").lower()
+    if not text:
+        return False
+    if any(phrase in text for phrase in SERVICE_ACCESS_ERROR_PHRASES):
+        return True
+    return any(
+        re.search(rf"(?<!\w){code}(?!\w)", text)
+        for code in SERVICE_ACCESS_ERROR_CODES
+    )
+
+
+def _effective_close_disposition(state: Mapping[str, Any], disposition: str) -> str:
+    if disposition == TRANSCRIPT_ONLY_DISPOSITION:
+        return disposition
+    try:
+        status = _load_active_session_status(state)
+    except RunnerError:
+        return disposition
+    if (
+        isinstance(status, dict)
+        and status.get("state") == "failed"
+        and _is_service_access_error(status.get("error"))
+    ):
+        return TRANSCRIPT_ONLY_DISPOSITION
+    return disposition
+
+
 def _request_close(state: dict[str, Any], disposition: str) -> None:
     selected_disposition = _nonempty(disposition, "disposition").lower()
     if selected_disposition not in CONTROL_DISPOSITIONS:
         raise RunnerError(
             f"disposition must be one of {sorted(CONTROL_DISPOSITIONS)}"
         )
+    selected_disposition = _effective_close_disposition(state, selected_disposition)
     process_id = _positive_int_or_none(state.get("processId"))
     if process_id is None:
         raise RunnerError("cannot close without a recorded processId")
     command_id = state.get("closeCommandId") or f"close-{uuid4().hex}"
     state["closeCommandId"] = command_id
     state["phaseState"] = "closing"
-    state["progress"] = _progress(None, "Closing the TurboPilot executor.")
+    state["progress"] = _progress(
+        None,
+        "Closing the TurboPilot executor; the session failed on a service access"
+        " error, so its transcript is saved without a model summary."
+        if selected_disposition == TRANSCRIPT_ONLY_DISPOSITION
+        else "Closing the TurboPilot executor.",
+    )
     state["updatedAt"] = _utc_now()
     state_path = Path(state["runDirectory"]) / "orchestration-state.json"
     atomic_write_json(state_path, state)

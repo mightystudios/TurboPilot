@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from mighty_ai_tools.phase_runner import (
     RunnerError,
+    _is_service_access_error,
     advance_phase,
     apply_coordinated_decision,
     attach_orchestration,
@@ -98,7 +99,7 @@ def write_capabilities(root: Path, **overrides: object) -> Path:
         "externalAssistantMessageTransport": "json-file",
         "externalAssistantMessageContractVersion": "1.0",
         "controlActions": ["continue", "replace", "close"],
-        "controlDispositions": ["abandon", "summarize_and_store"],
+        "controlDispositions": ["abandon", "summarize_and_store", "transcript_only"],
         "sessionStates": [
             "starting",
             "connecting",
@@ -152,6 +153,7 @@ def write_session_status(
     updated_at: str = "2026-10-20T01:00:00Z",
     command_id: str | None = None,
     command_state: str | None = None,
+    error: str | None = None,
 ) -> None:
     request = json.loads(request_path.read_text(encoding="ascii"))
     status = {
@@ -167,7 +169,11 @@ def write_session_status(
         "lastActivityAt": updated_at,
         "isWorking": state == "running",
         "hasPendingQuestion": state == "waiting_user",
-        "error": "test failure" if state == "failed" else None,
+        "error": (
+            error
+            if error is not None
+            else "test failure" if state == "failed" else None
+        ),
         "lastControlCommandId": command_id,
         "lastControlCommandState": command_state,
         "lastControlCommandError": (
@@ -985,6 +991,59 @@ class PhaseRunnerTests(unittest.TestCase):
         self.assertEqual(first["phaseState"], "closing")
         self.assertEqual(second["phaseState"], "closing")
         self.assertEqual(first["activeLaunchId"], second["activeLaunchId"])
+
+    def test_service_access_error_detection(self) -> None:
+        for text in (
+            "Session start failed: HTTP 402 Payment Required",
+            "provider returned 429",
+            "insufficient_quota: no budget left",
+            "rate limit exceeded for key",
+            "connect failed: connection refused",
+        ):
+            self.assertTrue(_is_service_access_error(text), text)
+        for text in (
+            None,
+            "",
+            "test failure",
+            "The phase result failed validation",
+            "timeout after 5000ms",
+        ):
+            self.assertFalse(_is_service_access_error(text), repr(text))
+
+    def test_close_after_service_failure_saves_transcript_only(self) -> None:
+        response = self.start()
+        state = state_from(response)
+        write_session_status(
+            Path(state["activeRequestPath"]),
+            state="failed",
+            error="Session start failed: HTTP 402 Payment Required",
+        )
+
+        close_orchestration(
+            response["statePath"],
+            disposition="summarize_and_store",
+            process_checker=lambda process_id: True,
+        )
+        control = json.loads(Path(state["controlPath"]).read_text(encoding="ascii"))
+        self.assertEqual(control["action"], "close")
+        self.assertEqual(control["disposition"], "transcript_only")
+
+    def test_close_keeps_disposition_without_service_failure(self) -> None:
+        response = self.start()
+        state = state_from(response)
+        write_session_status(
+            Path(state["activeRequestPath"]),
+            state="failed",
+            error="The phase result failed validation",
+        )
+
+        close_orchestration(
+            response["statePath"],
+            disposition="summarize_and_store",
+            process_checker=lambda process_id: True,
+        )
+        control = json.loads(Path(state["controlPath"]).read_text(encoding="ascii"))
+        self.assertEqual(control["disposition"], "summarize_and_store")
 
     def test_closed_incomplete_run_restarts_same_phase(self) -> None:
         response = self.start()

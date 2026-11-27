@@ -2167,6 +2167,14 @@ public partial class MainWindow : TurbolandWindow
 				await chat.ArchiveAsync();
 				_summarizingSession = false;
 			}
+			else if (disposition == SessionDisposition.TranscriptOnly)
+			{
+				// Nothing is asked of the model: the service may be down
+				// or spent. The transcripts are already saved as they
+				// arrived; the record notes how the session ended so a
+				// resume rebuilds its context from the transcript.
+				chat.MarkTranscriptOnly();
+			}
 			await chat.DisposeAsync();
 		}
 		finally
@@ -2211,7 +2219,8 @@ public partial class MainWindow : TurbolandWindow
 	private async Task<bool> StartChatCoreAsync(ChatSessionOptions options, string? resumeId,
 		SummaryBootstrap? bootstrap, SessionDisposition? disposition = null,
 		CustomizationLibrary? suppliedCustomizations = null,
-		string? managedSessionId = null)
+		string? managedSessionId = null,
+		bool resumeFromTranscript = false)
 	{
 		await _sessionChange.WaitAsync();
 		using var cancellation = new CancellationTokenSource();
@@ -2284,6 +2293,11 @@ public partial class MainWindow : TurbolandWindow
 			}
 			else if (resumeId is null)
 				await chat.StartAsync(options, cancellation.Token);
+			else if (resumeFromTranscript)
+			{
+				await chat.ResumeFromTranscriptAsync(resumeId, options, cancellation.Token);
+				OpenTranscriptAtEnd();
+			}
 			else
 			{
 				await chat.ResumeAsync(resumeId, options, cancellation.Token);
@@ -2315,7 +2329,7 @@ public partial class MainWindow : TurbolandWindow
 		}
 		catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
 		{
-			await EndChatCoreAsync(managedSessionId is not null
+			await EndChatCoreAsync(managedSessionId is not null || resumeFromTranscript
 				? SessionDisposition.Preserve
 				: resumeId is null
 				? SessionDisposition.Abandon
@@ -2326,7 +2340,7 @@ public partial class MainWindow : TurbolandWindow
 		{
 			_lastSessionFailure = ex.Message;
 			AppendOutput($"\r\n[error] Session start failed: {ex.Message}\r\n\r\n");
-			await EndChatCoreAsync(managedSessionId is not null
+			await EndChatCoreAsync(managedSessionId is not null || resumeFromTranscript
 				? SessionDisposition.Preserve
 				: resumeId is null
 				? SessionDisposition.Abandon
@@ -2514,7 +2528,24 @@ public partial class MainWindow : TurbolandWindow
 			// first permission check of the resumed session answers the way
 			// the original session would have.
 			var permissionsRestored = Permissions.PermissionService.Restore(options.WorkspaceFolder, selected.Permissions);
-			if (!await StartChatCoreAsync(options, selected.SessionId, null, disposition))
+			// A session that ended with its transcript alone was never
+			// summarized, and the service that failed it may still be
+			// down; its transcript is what a continuation has to work from.
+			SummaryBootstrap? transcriptBootstrap = null;
+			if (selected.TranscriptOnly)
+			{
+				try
+				{
+					transcriptBootstrap = ChatService.TranscriptBootstrap(
+						selected, _sessionStore.ReadTranscript(selected.SessionId));
+				}
+				catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+				{
+					transcriptBootstrap = null;
+				}
+			}
+			if (!await StartChatCoreAsync(options, selected.SessionId, transcriptBootstrap,
+				disposition, resumeFromTranscript: selected.TranscriptOnly))
 				return;
 			if (permissionsRestored && _chat is not null)
 			{
@@ -3303,14 +3334,13 @@ public partial class MainWindow : TurbolandWindow
 		if (chat is null || !IsSessionActive || IsSendingInput || _closing) return;
 		var disposition = SessionDispositionDialog.Choose(this,
 			"Reset Context ends the current session and starts a new conversation with the same settings.\r\n\r\n"
-			+ "Storing keeps the previous transcript on screen. Abandoning clears it.");
+			+ "Storing or saving the transcript keeps the previous transcript on screen. Abandoning clears it.");
 		if (disposition is null)
 			return;
 
 		var options = chat.RequestedOptions;
-		var pages = disposition == SessionDisposition.SummarizeAndStore
-			? CaptureOutputPages()
-			: [];
+		var kept = disposition is SessionDisposition.SummarizeAndStore or SessionDisposition.TranscriptOnly;
+		var pages = kept ? CaptureOutputPages() : [];
 		if (!await StartChatCoreAsync(options, null, null, disposition))
 			return;
 		if (_chat is null)
@@ -3318,7 +3348,7 @@ public partial class MainWindow : TurbolandWindow
 		// StartChatCoreAsync clears both views for the new session. The
 		// stored conversation remains visible, while abandoning leaves it
 		// cleared along with its saved files.
-		if (disposition == SessionDisposition.SummarizeAndStore)
+		if (kept)
 			LoadOutputPages(pages, selectNewest: true);
 		var (text, banner) = NoticeFormatter.Status("reset", "Context cleared. The model starts from nothing.");
 		_chat.AddNotice(text, banner);

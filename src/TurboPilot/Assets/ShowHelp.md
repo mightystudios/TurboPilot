@@ -169,6 +169,7 @@ A command must occupy the complete one-line prompt. An unknown command is sent t
 When replacing a session, resetting context, viewing or resuming another session, or closing TurboPilot:
 
 - **Summarize and Store** asks for a short archive label and keeps metadata plus Raw and Rendered transcripts.
+- **Save Transcript** keeps the metadata and both transcripts without asking the model for anything. Use it when the service is unavailable or over its cost limit. The session is listed by its opening prompt until a later end summarizes it.
 - **Abandon** skips summarization and deletes that session's saved files.
 - **Cancel** leaves the session running.
 
@@ -182,7 +183,7 @@ implementor role from the durable checkpoint and current workspace.
 **Session > Past Sessions** searches saved sessions by summary, workspace, prompt, or ID.
 
 - **View** opens history without connecting a model and starts at its first output window.
-- **Resume** reconnects the original conversation and starts at its newest output window.
+- **Resume** reconnects the original conversation and starts at its newest output window. A session saved with **Save Transcript** resumes onto a fresh runtime context instead: its saved transcript and your earlier requests accompany your next prompt, since no model summary exists.
 - **Delete** removes all saved files for the selected sessions. Ctrl and Shift select multiple rows.
 - The currently running session cannot be resumed or deleted.
 

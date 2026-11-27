@@ -35,6 +35,26 @@ public sealed class SessionRecord
 	public string Summary { get; set; } = "";
 
 	/// <summary>
+	/// True when the session last ended with only its transcripts saved:
+	/// no archive label was written because the model could not be asked,
+	/// usually an unavailable service or a spent cost limit. A resume
+	/// rebuilds the runtime context from the saved transcript instead of
+	/// resuming the provider session. Cleared once an archive summary is
+	/// stored, since the session then has a model-written label again.
+	/// </summary>
+	public bool TranscriptOnly { get; set; }
+
+	/// <summary>
+	/// The provider session the saved history last ran on. A session that
+	/// was reopened onto a fresh runtime context has a provider ID of its
+	/// own rather than its history ID; a resume must reconnect to the
+	/// runtime that holds the newest work, not the one that started it.
+	/// Null for sessions saved before this was recorded, which resume on
+	/// the history ID as they always did.
+	/// </summary>
+	public string? ProviderSessionId { get; set; }
+
+	/// <summary>
 	/// How many requests had been sent when the summary was written. A
 	/// session reopened and closed again without being asked anything
 	/// has nothing new to say, and asking anyway would spend a model

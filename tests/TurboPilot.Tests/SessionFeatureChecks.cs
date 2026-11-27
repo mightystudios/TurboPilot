@@ -31,6 +31,7 @@ internal static class SessionFeatureChecks
 		await CheckLiveChangesAsync(workspace, provider, options);
 		await CheckHandoffAsync(workspace, provider, options);
 		await CheckArchiveAsync(workspace, provider, options);
+		await CheckTranscriptOnlyAsync(workspace, provider, options);
 		await CheckAgenticLinksAsync(workspace, provider, options);
 		await CheckPlanAsync(workspace, provider, options);
 		Check.Equal(0, provider.Errors.Count, "The loopback provider must not hide failures: " + string.Join(" | ", provider.Errors));
@@ -411,6 +412,75 @@ internal static class SessionFeatureChecks
 				"A session closed mid-turn must end rather than ask for a summary.");
 			held.Release.TrySetResult();
 		}
+	}
+
+	/// <summary>
+	/// A session ended with its transcript alone, for a service that is
+	/// unavailable or spent. Nothing may be asked of the model, the
+	/// transcripts must survive with a record saying how the session
+	/// ended, and a resume must rebuild the context from the transcript
+	/// on a fresh runtime rather than reconnecting to the old one.
+	/// </summary>
+	private static async Task CheckTranscriptOnlyAsync(TestWorkspace workspace, LocalProvider provider, ChatSessionOptions options)
+	{
+		string sessionId;
+		await using (var chat = workspace.CreateChat())
+		{
+			await chat.StartAsync(options);
+			sessionId = chat.SessionId!;
+			provider.Replies.Enqueue(new LocalProvider.Reply("Reworked the parser."));
+			await RuntimeChecks.SendAndWaitAsync(chat, OpeningRequest);
+			var before = provider.Requests.Count;
+			chat.MarkTranscriptOnly();
+			Check.Equal(before, provider.Requests.Count, "Saving a transcript must ask the model for nothing");
+			var saved = workspace.Store.Load(sessionId);
+			Check.True(saved.TranscriptOnly, "The record must say the session ended on its transcript alone");
+			Check.True(workspace.Store.ReadTranscript(sessionId).Contains(OpeningRequest, StringComparison.Ordinal),
+				"The transcript is saved with the session for the next one to find");
+			Check.True(saved.DisplayLabel.Contains(OpeningRequest, StringComparison.Ordinal),
+				"Without a summary the Past Sessions row falls back to the opening prompt");
+		}
+
+		await using (var reopened = workspace.CreateChat())
+		{
+			await reopened.ResumeFromTranscriptAsync(sessionId, options);
+			Check.Equal(sessionId, reopened.SessionId, "A transcript resume keeps the history ID");
+			Check.True(reopened.ProviderSessionId != sessionId,
+				"A transcript resume runs on a fresh provider session, not the failing one");
+			Check.True(reopened.Transcript.Contains(OpeningRequest, StringComparison.Ordinal),
+				"The saved transcript returns to the window");
+			var record = workspace.Store.Load(sessionId);
+			Check.True(record.TranscriptOnly,
+				"A transcript resume leaves the note in place until a model summarizes");
+			Check.Equal(reopened.ProviderSessionId, record.ProviderSessionId,
+				"The newest provider session is recorded as the one a later resume reconnects to");
+
+			var bootstrap = ChatService.TranscriptBootstrap(record, workspace.Store.ReadTranscript(sessionId))
+				?? throw new InvalidOperationException("The saved transcript must carry a continuation.");
+			reopened.SetBootstrap(bootstrap);
+			provider.Replies.Enqueue(new LocalProvider.Reply("Picking up from the transcript."));
+			await RuntimeChecks.SendAndWaitAsync(reopened, "Continue where it left off.");
+			var request = provider.Requests.Last().GetRawText();
+			Check.True(request.Contains("no model summary")
+					&& request.Contains(OpeningRequest, StringComparison.Ordinal)
+					&& request.Contains("Current user request", StringComparison.Ordinal),
+				"The first prompt after a transcript resume carries the transcript.");
+
+			provider.Replies.Enqueue(new LocalProvider.Reply(
+				"I reworked the parser and picked up the transcript."));
+			var line = await reopened.ArchiveAsync();
+			Check.True(!string.IsNullOrEmpty(line), "The archive label is written once the model can answer");
+			Check.True(!workspace.Store.Load(sessionId).TranscriptOnly,
+				"A session with a fresh summary is no longer resumed from its transcript");
+		}
+
+		await using (var reconnected = workspace.CreateChat())
+		{
+			await reconnected.ResumeAsync(sessionId, options);
+			Check.Equal(workspace.Store.Load(sessionId).ProviderSessionId, reconnected.ProviderSessionId,
+				"A normal resume reconnects the provider session the history last ran on");
+		}
+		Console.WriteLine("PASS transcript-only endings and resume from the saved transcript");
 	}
 
 	// Narration that accompanies a tool call is linked as well as the final answer, across a

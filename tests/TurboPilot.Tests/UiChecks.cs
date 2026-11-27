@@ -959,6 +959,8 @@ internal static class UiChecks
 				storeDialogs++;
 				Check.Equal("Summarize and Store", Control<Button>(dialog, "buttonStore").Content,
 					"Name the history-retaining choice");
+				Check.Equal("Save Transcript", Control<Button>(dialog, "buttonTranscript").Content,
+					"Name the no-model history-retaining choice");
 				Check.Equal("Abandon", Control<Button>(dialog, "buttonAbandon").Content,
 					"Name the destructive choice");
 				Invoke(dialog, "OnStore", dialog, new RoutedEventArgs());
@@ -1036,6 +1038,7 @@ internal static class UiChecks
 			Check.Equal("Start or resume a session to begin.", Status(window), "Return to the initial state after canceling startup");
 			Console.WriteLine("PASS ending during startup without a ghost session");
 			await CheckResetDispositionAsync(application, window, workspace, provider, options);
+			await CheckTranscriptOnlyDispositionAsync(application, window, workspace, provider, options);
 			await CheckReplacementDispositionAsync(application, window, workspace, provider, options);
 			await CheckReadmeOfferAsync(application, window, workspace, provider, options);
 			await CheckSessionWindowAsync(application, window, workspace, provider, options);
@@ -1428,6 +1431,69 @@ internal static class UiChecks
 		await window.EndSessionAsync(SessionDisposition.Abandon);
 		Check.Equal(0, SessionFileCount(workspace, newSessionId), "Clean up the reset fixture session");
 		Console.WriteLine("PASS Reset Context asks for disposition and abandons without summarizing");
+	}
+
+	/// <summary>
+	/// The Save Transcript choice, for a service that is unavailable or
+	/// over its cost limit: the session ends with its saved transcripts
+	/// and no model call, and resuming it rebuilds the context from the
+	/// transcript on a fresh runtime.
+	/// </summary>
+	private static async Task CheckTranscriptOnlyDispositionAsync(Application application, MainWindow window,
+		TestWorkspace workspace, LocalProvider provider, ChatSessionOptions options)
+	{
+		await InvokeTask(window, "StartChatAsync", options, null);
+		const string fixtureReply = "History that a transcript-only end must keep.";
+		provider.Replies.Enqueue(new LocalProvider.Reply(fixtureReply));
+		SetInput(window, "Create history before a transcript-only end.");
+		Click(window, "buttonSend");
+		await Check.UntilAsync(() => Status(window).StartsWith("Ready..") && window.OutputText.Contains(fixtureReply),
+			"The transcript-only fixture turn did not finish.");
+
+		var sessionId = Field<ChatService>(window, "_chat").SessionId!;
+		var providerSessionId = Field<ChatService>(window, "_chat").ProviderSessionId;
+		var archiveRequests = ArchiveRequestCount(provider);
+		var dispositionDialogs = 0;
+		using (DialogAction<SessionDispositionDialog>(application, dialog =>
+		{
+			dispositionDialogs++;
+			Invoke(dialog, "OnTranscript", dialog, new RoutedEventArgs());
+		}))
+		{
+			Check.True(await window.EndSessionAsync(), "The save-transcript choice must end the session.");
+		}
+		Check.Equal(1, dispositionDialogs, "Ask once how the session should end");
+		Check.Equal(archiveRequests, ArchiveRequestCount(provider),
+			"Save Transcript must not ask the model for an archive label");
+		Check.Equal(3, SessionFileCount(workspace, sessionId),
+			"Save Transcript must retain the metadata and both transcripts");
+		Check.True(workspace.Store.Load(sessionId).TranscriptOnly,
+			"The saved record must say the session ended on its transcript alone");
+
+		await ChoosePastSessionAsync(application, window, sessionId, "buttonResume");
+		await Check.UntilAsync(() => window.IsSessionActive && Status(window).StartsWith("Ready.."),
+			"Resuming a transcript-only session did not come back.", timeoutSeconds: 45);
+		var resumed = Field<ChatService>(window, "_chat");
+		Check.Equal(sessionId, resumed.SessionId, "Resume keeps the saved history ID");
+		Check.True(resumed.ProviderSessionId != providerSessionId,
+			"A transcript-only resume runs on a fresh provider session");
+		Check.True(window.OutputText.Contains(fixtureReply), "The saved transcript returns on resume");
+
+		provider.Replies.Enqueue(new LocalProvider.Reply("Continuing from the transcript."));
+		SetInput(window, "Continue the saved work.");
+		Click(window, "buttonSend");
+		await Check.UntilAsync(() => Status(window).StartsWith("Ready..")
+			&& window.OutputText.Contains("Continuing from the transcript."),
+			"The first prompt after a transcript resume did not finish.");
+		var request = provider.Requests.Last().GetRawText();
+		Check.True(request.Contains("no model summary")
+				&& request.Contains("Continue the saved work.", StringComparison.Ordinal)
+				&& request.Contains(fixtureReply),
+			"The first prompt after a transcript resume carries the saved transcript.");
+
+		await window.EndSessionAsync(SessionDisposition.Abandon);
+		Check.Equal(0, SessionFileCount(workspace, sessionId), "Clean up the transcript-only fixture session");
+		Console.WriteLine("PASS save-transcript end and resume from the saved transcript");
 	}
 
 	private static async Task CheckReplacementDispositionAsync(Application application, MainWindow window,

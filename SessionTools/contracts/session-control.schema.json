@@ -39,7 +39,8 @@
 		"disposition": {
 			"enum": [
 				"abandon",
-				"summarize_and_store"
+				"summarize_and_store",
+				"transcript_only"
 			]
 		},
 		"launchRequestPath": {
