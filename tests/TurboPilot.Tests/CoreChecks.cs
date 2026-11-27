@@ -250,9 +250,9 @@ internal static class CoreChecks
 			Check.Equal(262144, models.Single(model => model.Id == "nano-model-two").ContextWindowTokens,
 				"Read every advertised context window.");
 			var pricedModel = models.Single(model => model.Id == "nano-model");
-			Check.Equal(26.05m, pricedModel.EstimatedCostUsd,
+			Check.Equal(13.20m, pricedModel.EstimatedCostUsd,
 				"Estimate the fixed prompt/completion cost using NanoGPT pricing.");
-			Check.Equal("nano-model  ($26.05)", pricedModel.DisplayLabel,
+			Check.Equal("nano-model  ($13.20)", pricedModel.DisplayLabel,
 				"Append the formatted cost estimate to the model picker label.");
 			var unpricedModel = models.Single(model => model.Id == "nano-model-two");
 			Check.Equal(null, unpricedModel.EstimatedCostUsd,
