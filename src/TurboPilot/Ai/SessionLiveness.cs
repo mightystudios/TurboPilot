@@ -22,6 +22,7 @@ internal static class SessionLiveness
 {
 	internal static readonly TimeSpan ProgressInterval = TimeSpan.FromSeconds(15);
 	internal static readonly TimeSpan KeepAliveInterval = TimeSpan.FromMinutes(4);
+	internal static readonly TimeSpan TurnStallWarning = TimeSpan.FromMinutes(2);
 
 	private static readonly HttpClient Http = new()
 	{
@@ -46,6 +47,43 @@ internal static class SessionLiveness
 			Fragment = "",
 		};
 		return builder.Uri;
+	}
+
+	/// <summary>
+	/// Asks the BYOK endpoint whether it will answer a fresh request.
+	/// Returns null when the session does not talk to a directly
+	/// reachable HTTP provider. A live answer during a stalled turn
+	/// means the in-flight request itself is stuck rather than the
+	/// service being down.
+	/// </summary>
+	internal static async Task<bool?> ProbeProviderAsync(ChatSessionOptions options)
+	{
+		if (!options.UseByok
+			|| !Uri.TryCreate(options.ByokEndpoint, UriKind.Absolute, out var endpoint)
+			|| (endpoint.Scheme != Uri.UriSchemeHttp && endpoint.Scheme != Uri.UriSchemeHttps))
+			return null;
+
+		var builder = new UriBuilder(endpoint)
+		{
+			Path = endpoint.AbsolutePath.TrimEnd('/') + "/models",
+			Query = "",
+			Fragment = "",
+		};
+		using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+		try
+		{
+			using var response = await Http.SendAsync(
+				new HttpRequestMessage(HttpMethod.Get, builder.Uri), timeout.Token).ConfigureAwait(false);
+			return true;
+		}
+		catch (HttpRequestException)
+		{
+			return false;
+		}
+		catch (TaskCanceledException)
+		{
+			return false;
+		}
 	}
 
 	internal static async Task<ProviderWarmupResult> WarmProviderAsync(

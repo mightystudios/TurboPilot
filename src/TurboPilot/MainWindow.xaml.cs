@@ -2449,13 +2449,14 @@ public partial class MainWindow : TurbolandWindow
 		_statusBase = _summarizingSession ? "Summarizing.."
 			: _sessionChanging ? "Starting.."
 			: _chat?.HasPendingQuestion == true ? "Waiting.."
+			: _chat?.IsTurnStalled == true ? "Stalled.."
 			: _chat?.IsWorking == true ? "Working.."
 			: _chat?.IsWarming == true ? "Warming.." : "Ready..";
 		if (_statusBase != previous && IsSessionActive)
 		{
-			if (_statusBase == "Waiting..")
+			if (_statusBase is "Waiting.." or "Stalled..")
 				Sounds.PlayAttention();
-			else if (_statusBase == "Ready.." && previous is "Working.." or "Waiting..")
+			else if (_statusBase == "Ready.." && previous is "Working.." or "Waiting.." or "Stalled..")
 				Sounds.PlayTurnComplete();
 		}
 		SetSessionActive(_chat is not null);

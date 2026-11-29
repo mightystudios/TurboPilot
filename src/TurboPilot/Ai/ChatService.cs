@@ -73,6 +73,7 @@ public sealed partial class ChatService : IAsyncDisposable
 	private string? _deferredTimeoutMessage;
 	private string? _failureMessage;
 	private bool _sessionIdlePending;
+	private bool _turnStallNotified;
 	private Func<ShellAuthenticationRequest, CancellationToken, Task<ShellAuthenticationResponse>>?
 		_shellAuthenticationHandler;
 	private static readonly TimeSpan TurnInterruptDeadline = TimeSpan.FromSeconds(5);
@@ -156,6 +157,27 @@ public sealed partial class ChatService : IAsyncDisposable
 	{
 		get { lock (_sync) return _lastSubstantiveActivityAt; }
 	}
+
+	// How long a working turn may stay silent before it is considered
+	// stalled. Tests shorten this to exercise the detection.
+	internal TimeSpan TurnStallWarning { get; set; } = SessionLiveness.TurnStallWarning;
+
+	/// <summary>
+	/// True while a turn is running, nothing is waiting on the user or a
+	/// tool, and the provider has sent no substantive event for
+	/// <see cref="TurnStallWarning"/>. A stalled turn is usually a
+	/// provider request that never returns; the user can stop it safely.
+	/// </summary>
+	public bool IsTurnStalled
+	{
+		get { lock (_sync) return IsTurnStalledCore(DateTimeOffset.UtcNow); }
+	}
+
+	private bool IsTurnStalledCore(DateTimeOffset now) =>
+		_isWorking
+		&& _questions.Count == 0
+		&& !_toolCalls.Values.Any(call => !call.IsCompleted)
+		&& now - _lastSubstantiveActivityAt >= TurnStallWarning;
 	public string? FailureMessage
 	{
 		get { lock (_sync) return _failureMessage; }
@@ -281,6 +303,7 @@ public sealed partial class ChatService : IAsyncDisposable
 				_connectionStarted = Stopwatch.GetTimestamp();
 				_lastActivity = _connectionStarted;
 				_lastSubstantiveActivityAt = DateTimeOffset.UtcNow;
+				_turnStallNotified = false;
 				_failureMessage = null;
 				_maintenanceTask ??= MaintainSessionAsync();
 			}
@@ -514,6 +537,7 @@ public sealed partial class ChatService : IAsyncDisposable
 				_turnStarted = Stopwatch.GetTimestamp();
 				_lastActivity = _turnStarted;
 				_lastSubstantiveActivityAt = DateTimeOffset.UtcNow;
+				_turnStallNotified = false;
 				_failureMessage = null;
 				_deferredTimeoutMessage = null;
 				_turnIdle = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -731,6 +755,7 @@ public sealed partial class ChatService : IAsyncDisposable
 			{
 				var reportProgress = false;
 				var keepAliveDue = false;
+				var stallDue = false;
 				lock (_sync)
 				{
 					var waitingForUser = _questions.Count > 0;
@@ -743,10 +768,13 @@ public sealed partial class ChatService : IAsyncDisposable
 						&& Stopwatch.GetElapsedTime(_lastActivity) >= SessionLiveness.KeepAliveInterval;
 					if (keepAliveDue)
 						_lastActivity = Stopwatch.GetTimestamp();
+					stallDue = IsTurnStalledCore(DateTimeOffset.UtcNow) && !_turnStallNotified;
 				}
 
 				if (reportProgress)
 					StateChanged?.Invoke();
+				if (stallDue)
+					_ = NoticeTurnStallIfDueAsync();
 				if (keepAliveDue)
 				{
 					var keepAlive = KeepAliveAsync();
@@ -759,6 +787,46 @@ public sealed partial class ChatService : IAsyncDisposable
 		{
 			// Normal session shutdown.
 		}
+	}
+
+	/// <summary>
+	/// Diagnoses a silent turn once per stall. Reports the silence and
+	/// context use, probes the provider so the notice can say whether
+	/// the service itself answers, and names the work-arounds: stop the
+	/// turn, compact the context, or restart with a hand-off. Substantive
+	/// activity re-arms the notice, so a turn that stalls twice is
+	/// diagnosed twice.
+	/// </summary>
+	internal async Task NoticeTurnStallIfDueAsync()
+	{
+		string header;
+		lock (_sync)
+		{
+			if (_turnStallNotified || !IsTurnStalledCore(DateTimeOffset.UtcNow))
+				return;
+			_turnStallNotified = true;
+			var silence = DateTimeOffset.UtcNow - _lastSubstantiveActivityAt;
+			var turnElapsed = _turnStarted == 0 ? silence : Stopwatch.GetElapsedTime(_turnStarted);
+			header = "No response from the model for " + ShortText.Elapsed(silence)
+				+ " (turn running " + ShortText.Elapsed(turnElapsed)
+				+ "; context " + ContextUsedTokens / 1024 + "K/" + ContextWindowTokens / 1024 + "K tokens"
+				+ (_options.UseByok
+					? "; model " + _options.Model + " at " + _options.ByokEndpoint
+					: "; model " + _options.Model)
+				+ ").";
+		}
+
+		var probe = await SessionLiveness.ProbeProviderAsync(_options).ConfigureAwait(false);
+		var verdict = probe switch
+		{
+			true => " The service answers new requests, so this request itself is stuck.",
+			false => " The service does not answer new requests either; it may be down or saturated.",
+			null => "",
+		};
+		AddNotice(NoticeFormatter.Status("warning", header + verdict
+			+ " Press Stop to end the turn; the session and transcript are kept."
+			+ " If this repeats, use Session > Compact Context to free tokens, or"
+			+ " Session > Reset Context to start a fresh session with the same settings."));
 	}
 
 	internal async Task KeepAliveAsync()
@@ -1211,6 +1279,7 @@ public sealed partial class ChatService : IAsyncDisposable
 				if (IsSubstantiveActivity(evt))
 				{
 					_lastSubstantiveActivityAt = DateTimeOffset.UtcNow;
+					_turnStallNotified = false;
 					_deferredTimeoutMessage = null;
 				}
 				switch (evt)
@@ -2357,6 +2426,8 @@ public sealed partial class ChatService : IAsyncDisposable
 				_isWorking = true;
 				_turnStarted = Stopwatch.GetTimestamp();
 				_lastActivity = _turnStarted;
+				_lastSubstantiveActivityAt = DateTimeOffset.UtcNow;
+				_turnStallNotified = false;
 				_deferredTimeoutMessage = null;
 				_turnIdle = new(TaskCreationOptions.RunContinuationsAsynchronously);
 				idle = _turnIdle.Task;

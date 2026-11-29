@@ -51,6 +51,7 @@ internal static class CoreChecks
 		await CheckTurnInterruptionDeadlineAsync();
 		await CheckQuestionsAsync();
 		await CheckEventsAsync();
+		await CheckTurnStallDetectionAsync();
 		await CheckToolRowsAsync();
 		CheckHistoryAndStatus();
 		Console.WriteLine("PASS configuration, history storage, questions, streaming events, tool rows, usage, prompt navigation, and external tools");
@@ -1881,6 +1882,47 @@ internal static class CoreChecks
 		chat.HandleSessionEvent(SessionEvent.FromJson("""{"type":"session.mcp_servers_loaded","data":{"servers":[{"name":"fixture","status":"failed","error":"Connection refused"}]}}"""));
 		Check.Equal(1, chat.Transcript.Split("Connection refused").Length - 1, "Surface server failures without duplicate notices");
 		Check.Equal(0, errors.Count, "All event fixtures must be processed");
+	}
+
+	private static async Task CheckTurnStallDetectionAsync()
+	{
+		await using var chat = new ChatService();
+		var notices = new StringBuilder();
+		chat.TranscriptReceived += text => notices.Append(text);
+		chat.HandleSessionEvent(SessionEvent.FromJson("""{"type":"assistant.turn_start","data":{"turnId":"turn-1"}}"""));
+		Check.True(chat.IsWorking, "A turn must mark the session working.");
+		Check.True(!chat.IsTurnStalled, "A fresh turn must not read as stalled.");
+
+		chat.TurnStallWarning = TimeSpan.FromMilliseconds(60);
+		await Task.Delay(140);
+		Check.True(chat.IsTurnStalled, "A turn silent past the threshold must read as stalled.");
+
+		static int StallNotices(string text) => (text.Split("[warning] No response").Length) - 1;
+
+		await chat.NoticeTurnStallIfDueAsync();
+		Check.Equal(1, StallNotices(notices.ToString()),
+			"The first stall must be diagnosed in the transcript.");
+		await chat.NoticeTurnStallIfDueAsync();
+		Check.Equal(1, StallNotices(notices.ToString()), "One stall must produce exactly one notice.");
+
+		chat.HandleSessionEvent(SessionEvent.FromJson("""{"type":"assistant.message_delta","data":{"messageId":"m1","deltaContent":"back"}}"""));
+		Check.True(!chat.IsTurnStalled, "Streaming must clear the stall.");
+		await Task.Delay(140);
+		await chat.NoticeTurnStallIfDueAsync();
+		Check.Equal(2, StallNotices(notices.ToString()), "New activity must re-arm the stall notice.");
+
+		chat.HandleSessionEvent(SessionEvent.FromJson("""{"type":"tool.execution_start","data":{"toolCallId":"stall-tool","toolName":"shell","arguments":{"command":"build"}}}"""));
+		Check.True(!chat.IsTurnStalled, "A running tool command is progress, not a stall.");
+		await Task.Delay(140);
+		Check.True(!chat.IsTurnStalled, "A running tool must stay exempt from the stall clock.");
+		await chat.NoticeTurnStallIfDueAsync();
+		Check.Equal(2, StallNotices(notices.ToString()), "A running tool must not be reported as a stall.");
+		chat.HandleSessionEvent(SessionEvent.FromJson("""{"type":"tool.execution_complete","data":{"toolCallId":"stall-tool","success":true,"result":{"content":"build complete"}}}"""));
+		await Task.Delay(140);
+		Check.True(chat.IsTurnStalled, "Once the tool settles, the silent turn stalls again.");
+
+		chat.HandleSessionEvent(SessionEvent.FromJson("""{"type":"session.idle","data":{}}"""));
+		Check.True(!chat.IsTurnStalled, "An idle session is never stalled.");
 	}
 
 	/// <summary>
