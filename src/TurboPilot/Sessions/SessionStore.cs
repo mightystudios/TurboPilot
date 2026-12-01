@@ -203,7 +203,8 @@ public sealed class SessionStore
 		if (record.SessionId != sessionId || record.Options is null || record.Prompts is null)
 			throw new InvalidDataException($"Session '{sessionId}' has invalid metadata.");
 		if (record.CoordinatedRun is { } run
-			&& (!CoordinatedRunStatuses.IsValid(run.Status)
+			&& (run.StartedAt == default
+				|| !CoordinatedRunStatuses.IsValid(run.Status)
 				|| string.IsNullOrWhiteSpace(run.ManifestPath)
 				|| string.IsNullOrWhiteSpace(run.StatePath)
 				|| string.IsNullOrWhiteSpace(run.RoadmapId)

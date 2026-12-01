@@ -39,6 +39,7 @@ PHASE_STATES = {
     "replacing",
     "closing",
     "closed",
+    "canceled",
     "failed",
 }
 CONTROL_DISPOSITIONS = {"abandon", "summarize_and_store", "transcript_only"}
@@ -140,6 +141,8 @@ def start_orchestration(
                 )
                 state["updatedAt"] = _utc_now()
                 atomic_write_json(state_path, state)
+            if state["phaseState"] == "canceled":
+                raise RunnerError("the coordinated run was canceled")
             if (
                 process_alive
                 or state["phaseState"] == "completed"
@@ -277,8 +280,10 @@ def rebind_attached_orchestration(
     state_file = Path(state_path).resolve()
     with _exclusive_lock(state_file.parent):
         state = _load_state(state_file)
-        if state["phaseState"] == "closed":
-            raise RunnerError("a completed coordinated run cannot be resumed")
+        if state["cancelRequested"]:
+            raise RunnerError("the coordinated run was canceled")
+        if state["phaseState"] in {"closed", "canceled"}:
+            raise RunnerError("a finished coordinated run cannot be resumed")
         if state["pendingReplacement"] is not None:
             _promote_pending(state, state["pendingReplacement"])
 
@@ -353,6 +358,12 @@ def update_progress(
     state_file = Path(state_path).resolve()
     with _exclusive_lock(state_file.parent):
         state = _load_state(state_file)
+        if state["cancelRequested"]:
+            state["phaseState"] = "canceled"
+            state["progress"] = _progress(None, "Coordinated run canceled by the user.")
+            state["updatedAt"] = _utc_now()
+            atomic_write_json(state_file, state)
+            return _state_response(state_file, state)
         if state["phaseState"] in {
             "completed",
             "replacing",
@@ -384,6 +395,12 @@ def complete_phase(
             raise RunnerError("result roadmapId does not match orchestration state")
         if candidate["phaseId"] != state["activePhaseId"]:
             raise RunnerError("result phaseId does not match the active phase")
+        if state["cancelRequested"]:
+            state["phaseState"] = "canceled"
+            state["progress"] = _progress(None, "Coordinated run canceled by the user.")
+            state["updatedAt"] = _utc_now()
+            atomic_write_json(state_file, state)
+            raise RunnerError("the coordinated run was canceled before phase completion")
 
         destination = Path(state["activeResultPath"]).resolve()
         if state["phaseState"] == "completed":
@@ -1157,6 +1174,14 @@ def inspect_orchestration(
             if changed:
                 atomic_write_json(state_file, state)
 
+        if state["cancelRequested"] and state["phaseState"] in {"starting", "running"}:
+            session_status = _load_active_session_status(state)
+            if session_status is not None and session_status["state"] == "idle":
+                state["phaseState"] = "canceled"
+                state["progress"] = _progress(None, "Coordinated run canceled by the user.")
+                state["updatedAt"] = _utc_now()
+                atomic_write_json(state_file, state)
+
         process_id = _positive_int_or_none(state.get("processId"))
         process_alive = process_id is not None and checker(process_id)
         session_status = _load_active_session_status(state)
@@ -1193,6 +1218,27 @@ def inspect_orchestration(
             "completedPhases": list(state["completedPhases"]),
             "progress": dict(state["progress"]),
         }
+
+
+def cancel_orchestration(
+    state_path: str | Path,
+) -> dict[str, Any]:
+    """Mark a run canceled; leave its current TurboPilot session available to the user."""
+    state_file = Path(state_path).resolve()
+    with _exclusive_lock(state_file.parent):
+        state = _load_state(state_file)
+        if state["pendingReplacement"] is not None:
+            raise RunnerError("cannot cancel while a session replacement is pending")
+        if state["phaseState"] in {"closed", "canceled"}:
+            return _state_response(state_file, state, reused=True)
+        if state["phaseState"] not in {"starting", "running", "completed"}:
+            raise RunnerError(f"cannot cancel while phaseState is {state['phaseState']!r}")
+        state["cancelRequested"] = True
+        state["phaseState"] = "canceled"
+        state["progress"] = _progress(None, "Coordinated run canceled by the user.")
+        state["updatedAt"] = _utc_now()
+        atomic_write_json(state_file, state)
+        return _state_response(state_file, state)
 
 
 def close_orchestration(
@@ -1250,6 +1296,7 @@ def _new_state(
         "progress": _progress(None, "Orchestration created."),
         "pendingReplacement": None,
         "closeCommandId": None,
+        "cancelRequested": False,
         "createdAt": now,
         "updatedAt": now,
     }
@@ -1472,8 +1519,10 @@ def _initial_prompt(
         "its successor. Report milestone progress with: "
         f'python "{runner_path}" progress --state "{state_path}" --task <task-id> --message '
         '"<plain-language-progress>". Run every validation command and verify each acceptance '
-        "criterion. Create a candidate result JSON with schemaVersion, roadmapId, phaseId, "
-        "summary, acceptanceCriteria, validation, and filesChanged, then submit it with: "
+        "criterion. If the user asks to stop or leave the coordinated run, stop work and "
+        "tell them to use /stop or Session > Exit Coordinated Run; that exits orchestration "
+        "while keeping the normal session and workspace. Create a candidate result JSON with "
+        "schemaVersion, roadmapId, phaseId, summary, acceptanceCriteria, validation, and filesChanged, then submit it with: "
         f'python "{runner_path}" complete --state "{state_path}" --result "<candidate-path>". '
         f"The runner writes the durable result to {result_path}. After completion, stop and "
         "wait for the orchestrator to replace this session."
@@ -1495,6 +1544,9 @@ def _orchestrator_prompt(
         f"document. The durable manifest is {manifest_path} and runner state is "
         f"{state_path}. Do not implement product code, edit orchestration sidecars, "
         "or start another TurboPilot process. Inspect repository evidence as needed. "
+        "If the user asks to stop or leave the coordinated run, stop orchestrating and "
+        "tell them to use /stop or Session > Exit Coordinated Run; that returns this "
+        "process to a regular session without discarding workspace changes. "
         "Record exactly one transition decision with the bundled runner, then report "
         "a concise user-facing rationale and stop. TurboPilot applies the decision "
         "only after this turn is idle. "
@@ -1988,6 +2040,8 @@ def _classify(
         return "closing", "TurboPilot is closing."
     if phase_state == "closed":
         return "closed", "The orchestration is closed."
+    if phase_state == "canceled":
+        return "canceled", "The coordinated run was canceled."
     if phase_state == "failed":
         return "failed", str(state["progress"]["message"])
     if not process_alive:
@@ -2317,6 +2371,7 @@ def _load_state(path: Path) -> dict[str, Any]:
         "progress",
         "pendingReplacement",
         "closeCommandId",
+        "cancelRequested",
         "createdAt",
         "updatedAt",
     }
@@ -2345,6 +2400,8 @@ def _load_state(path: Path) -> dict[str, Any]:
         raise RunnerError("orchestration state processId must be positive or null")
     if state["phaseState"] not in PHASE_STATES:
         raise RunnerError(f"invalid phaseState {state['phaseState']!r}")
+    if not isinstance(state["cancelRequested"], bool):
+        raise RunnerError("cancelRequested must be a boolean")
     completed = state.get("completedPhases")
     if not isinstance(completed, list) or any(
         not isinstance(value, str) or not _is_phase_id(value) for value in completed
@@ -2561,6 +2618,7 @@ def _state_response(
         "sessionStatusPath": state["activeSessionStatusPath"],
         "resultPath": state["activeResultPath"],
         "decisionPath": str(_coordinated_decision_path(state)),
+        "cancelRequested": bool(state.get("cancelRequested", False)),
         "completedPhases": list(state["completedPhases"]),
         "progress": dict(state["progress"]),
     }
@@ -2810,6 +2868,12 @@ def _build_parser() -> argparse.ArgumentParser:
     continuation.add_argument("--timeout", type=float, default=30.0)
     continuation.add_argument("--poll-seconds", type=float, default=0.25)
 
+    cancel = commands.add_parser(
+        "cancel",
+        help="Cancel the coordinated run without closing its TurboPilot session.",
+    )
+    cancel.add_argument("--state", required=True)
+
     close = commands.add_parser(
         "close",
         help="Close the managed TurboPilot executor process.",
@@ -2908,6 +2972,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arguments.poll_seconds,
                 arguments.attachment,
             )
+        elif arguments.command == "cancel":
+            value = cancel_orchestration(arguments.state)
         elif arguments.command == "close":
             value = close_orchestration(
                 arguments.state,

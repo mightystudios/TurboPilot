@@ -85,7 +85,39 @@ internal sealed class CoordinatedRunController : IDisposable
 
 	internal void MarkRunning(PhaseRunnerResponse state)
 	{
-		UpdateRecord(state, CoordinatedRunStatuses.Running);
+		UpdateRecord(state, state.PhaseState == "canceled"
+			? CoordinatedRunStatuses.Canceled
+			: state.PhaseState == "closed"
+				? CoordinatedRunStatuses.Completed
+				: CoordinatedRunStatuses.Running);
+	}
+
+	internal async Task CancelAsync()
+	{
+		if (Interlocked.Exchange(ref _stopping, 1) != 0)
+			return;
+		if (_chat is not null)
+			_chat.StateChanged -= OnChatStateChanged;
+		_lifetime.Cancel();
+		await _evaluation.WaitAsync();
+		try
+		{
+			var state = await _runner.CancelAsync(Run.StatePath);
+			state = _runner.ReadState(Run.StatePath);
+			UpdateRecord(state, CoordinatedRunStatuses.Canceled);
+		}
+		catch
+		{
+			Interlocked.Exchange(ref _stopping, 0);
+			if (_chat is { } chat)
+				chat.StateChanged += OnChatStateChanged;
+			throw;
+		}
+		finally
+		{
+			_evaluation.Release();
+		}
+		Completed?.Invoke();
 	}
 
 	private void OnChatStateChanged()
@@ -114,11 +146,23 @@ internal sealed class CoordinatedRunController : IDisposable
 			if (_stopping != 0 || chat is null || chat.IsWorking || chat.HasPendingQuestion)
 				return;
 			var state = _runner.ReadState(Run.StatePath);
+			if (state.CancelRequested)
+			{
+				state = await _runner.CancelAsync(Run.StatePath, _lifetime.Token);
+				state = _runner.ReadState(Run.StatePath);
+				UpdateRecord(state, CoordinatedRunStatuses.Canceled);
+				StateChanged?.Invoke(state);
+				Completed?.Invoke();
+				return;
+			}
 			UpdateRecord(
 				state,
-				state.PhaseState == "closed"
-					? CoordinatedRunStatuses.Completed
-					: CoordinatedRunStatuses.Running);
+				state.PhaseState switch
+				{
+					"closed" => CoordinatedRunStatuses.Completed,
+					"canceled" => CoordinatedRunStatuses.Canceled,
+					_ => CoordinatedRunStatuses.Running,
+				});
 			StateChanged?.Invoke(state);
 
 			PhaseRunnerResponse? transitioned = null;
@@ -141,13 +185,16 @@ internal sealed class CoordinatedRunController : IDisposable
 			{
 				UpdateRecord(
 					transitioned,
-					transitioned.PhaseState == "closed"
-						? CoordinatedRunStatuses.Completed
-						: CoordinatedRunStatuses.Running);
+					transitioned.PhaseState switch
+					{
+						"closed" => CoordinatedRunStatuses.Completed,
+						"canceled" => CoordinatedRunStatuses.Canceled,
+						_ => CoordinatedRunStatuses.Running,
+					});
 				StateChanged?.Invoke(transitioned);
 				state = transitioned;
 			}
-			if (state.PhaseState == "closed")
+			if (state.PhaseState is "closed" or "canceled")
 				Completed?.Invoke();
 			else if (state.PhaseState == "failed")
 				throw new InvalidOperationException(state.Progress.Message);

@@ -49,6 +49,9 @@ public sealed class CoordinatedRunRecord
 	/// <summary>Customization snapshot shared by all role contexts.</summary>
 	public required CustomizationLibrary ProfileCustomizations { get; init; }
 
+	/// <summary>When the overall coordinated effort began, retained across role switches and resumes.</summary>
+	public DateTimeOffset StartedAt { get; set; }
+
 	/// <summary>Current coordinated-run lifecycle status.</summary>
 	public string Status { get; set; } = CoordinatedRunStatuses.Preparing;
 
@@ -69,4 +72,10 @@ public sealed class CoordinatedRunRecord
 
 	/// <summary>When the coordinated-run metadata last changed.</summary>
 	public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+
+	internal TimeSpan Elapsed(DateTimeOffset now)
+	{
+		var startedAt = StartedAt == default ? UpdatedAt : StartedAt;
+		return now <= startedAt ? TimeSpan.Zero : now - startedAt;
+	}
 }

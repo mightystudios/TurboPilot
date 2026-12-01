@@ -200,6 +200,8 @@ public sealed partial class ChatService : IAsyncDisposable
 		_applicationInstructionsPath ?? ApplicationInstructions.DefaultPath;
 	public double AicUsed => Interlocked.Read(ref _sessionAicNano) / 1_000_000_000.0;
 	public SessionRecord? Record => _record;
+	internal TimeSpan SessionElapsed(DateTimeOffset now) =>
+		_record?.CoordinatedRun?.Elapsed(now) ?? TimeSpan.Zero;
 
 	/// <summary>
 	/// Elapsed time for the operation represented by the status line.
@@ -404,6 +406,11 @@ public sealed partial class ChatService : IAsyncDisposable
 				// the application holds whenever the resume happens.
 				_record.Customizations = _options.Customizations.Clone();
 				_record.Permissions = PermissionService.Snapshot(_options.WorkspaceFolder);
+				if (_record.CoordinatedRun is { } coordinatedRun
+					&& coordinatedRun.StartedAt == default)
+				{
+					coordinatedRun.StartedAt = _record.CreatedAt;
+				}
 				SaveUsage();
 			}
 			var connectionLabel = historySessionId is null

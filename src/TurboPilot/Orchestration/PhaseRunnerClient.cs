@@ -18,6 +18,7 @@ internal sealed record PhaseRunnerResponse
 	public string SessionStatusPath { get; init; } = "";
 	public string ResultPath { get; init; } = "";
 	public string DecisionPath { get; init; } = "";
+	public bool CancelRequested { get; init; }
 	public IReadOnlyList<string> CompletedPhases { get; init; } = [];
 	public PhaseRunnerProgress Progress { get; init; } = new();
 }
@@ -111,6 +112,13 @@ internal sealed class PhaseRunnerClient
 			["apply-decision", "--state", Path.GetFullPath(statePath)],
 			cancellationToken);
 
+	internal Task<PhaseRunnerResponse> CancelAsync(
+		string statePath,
+		CancellationToken cancellationToken = default) =>
+		RunAsync(
+			["cancel", "--state", Path.GetFullPath(statePath)],
+			cancellationToken);
+
 	internal async Task<PhaseSuiteValidationResponse> ValidateSuiteAsync(
 		string masterPath,
 		CancellationToken cancellationToken = default)
@@ -185,6 +193,8 @@ internal sealed class PhaseRunnerClient
 			DecisionPath = Path.Combine(
 				root.GetProperty("runDirectory").GetString() ?? "",
 				"orchestrator-decision.json"),
+			CancelRequested = root.TryGetProperty("cancelRequested", out var cancelRequested)
+				&& cancelRequested.ValueKind == JsonValueKind.True,
 			CompletedPhases = root.GetProperty("completedPhases")
 				.EnumerateArray()
 				.Select(item => item.GetString() ?? "")

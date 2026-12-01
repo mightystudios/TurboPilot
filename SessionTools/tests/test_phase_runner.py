@@ -22,6 +22,7 @@ from mighty_ai_tools.phase_runner import (
     apply_coordinated_decision,
     attach_orchestration,
     close_orchestration,
+    cancel_orchestration,
     complete_phase,
     continue_phase,
     enter_review,
@@ -257,6 +258,7 @@ class PhaseRunnerTests(unittest.TestCase):
             },
         )
         self.assertEqual(request["sessionControlPath"], state["controlPath"])
+        self.assertEqual(state["cancelRequested"], False)
         self.assertIn("do not ask setup", request["initialPrompt"].lower())
         self.assertIn('python "', request["initialPrompt"])
         self.assertIn('--state "', request["initialPrompt"])
@@ -975,6 +977,27 @@ class PhaseRunnerTests(unittest.TestCase):
             process_checker=lambda process_id: True,
         )
         self.assertEqual(stale["classification"], "stale_working")
+
+    def test_cancel_marks_run_terminal_without_closing_session(self) -> None:
+        response = self.attach()
+        canceled = cancel_orchestration(response["statePath"])
+        state = state_from(response)
+
+        self.assertEqual(canceled["phaseState"], "canceled")
+        self.assertTrue(canceled["cancelRequested"])
+        self.assertEqual(state["phaseState"], "canceled")
+        self.assertFalse(Path(state["controlPath"]).exists())
+        self.assertTrue(cancel_orchestration(response["statePath"])["cancelRequested"])
+        self.assertEqual(cancel_orchestration(response["statePath"])["phaseState"], "canceled")
+        with self.assertRaisesRegex(RunnerError, "canceled"):
+            rebind_attached_orchestration(response["statePath"], os.getpid())
+
+    def test_cancel_is_rejected_during_pending_replacement(self) -> None:
+        response = self.attach()
+        record_coordinated_decision(response["statePath"], "dispatch")
+        apply_coordinated_decision(response["statePath"], timeout=0)
+        with self.assertRaisesRegex(RunnerError, "replacement is pending"):
+            cancel_orchestration(response["statePath"])
 
     def test_close_is_idempotent(self) -> None:
         response = self.start()

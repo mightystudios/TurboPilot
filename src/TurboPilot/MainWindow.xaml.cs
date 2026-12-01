@@ -131,6 +131,7 @@ public partial class MainWindow : TurbolandWindow
 	private double _aic;
 	private bool _showAic;
 	private bool _statusMarqueeUpdatePending;
+	private readonly System.Windows.Threading.DispatcherTimer _coordinatedRunClock;
 	private HelpWindow? _helpWindow;
 
 	public MainWindow() : this(new SessionStore())
@@ -175,6 +176,20 @@ public partial class MainWindow : TurbolandWindow
 			Interval = TimeSpan.FromMilliseconds(RenderedUpdateBatchMilliseconds),
 		};
 		_renderedUpdateTimer.Tick += RenderedUpdateTimer_Tick;
+		_coordinatedRunClock = new System.Windows.Threading.DispatcherTimer(
+			System.Windows.Threading.DispatcherPriority.Background, Dispatcher)
+		{
+			Interval = TimeSpan.FromSeconds(1),
+		};
+		_coordinatedRunClock.Tick += (_, _) =>
+		{
+			if (_coordinatedRun is null && _chat?.Record?.CoordinatedRun is null)
+			{
+				_coordinatedRunClock.Stop();
+				return;
+			}
+			UpdateStatus();
+		};
 
 		// Cues are a saved preference, not session state, so they are live
 		// from startup rather than from the first session.
@@ -265,7 +280,7 @@ public partial class MainWindow : TurbolandWindow
 	{
 		IsSessionActive = active;
 		if (!active)
-			ActiveWorkspacePath = null;
+			ActiveWorkspacePath = _chat?.Record?.CoordinatedRun?.Profile.WorkspaceFolder;
 
 		var ready = active && !_sessionChanging && !_closing;
 		menuTools.IsEnabled = ready;
@@ -277,6 +292,8 @@ public partial class MainWindow : TurbolandWindow
 			&& _chat?.Record?.CoordinatedRun is null
 			&& !_sessionChanging && !_closing && !IsSendingInput;
 		menuPauseCoordinatedRun.IsEnabled = active && _coordinatedRun is not null
+			&& !_sessionChanging && !_closing;
+		menuCancelCoordinatedRun.IsEnabled = active && _coordinatedRun is not null
 			&& !_sessionChanging && !_closing;
 		menuPastSessions.IsEnabled = _coordinatedRun is null && !_sessionChanging && !_closing;
 		// Both describe a transcript that exists rather than drive the
@@ -322,6 +339,12 @@ public partial class MainWindow : TurbolandWindow
 			var full = string.Join("\r\n", new[] { modelLabel, _chat.Options.WorkspaceFolder }
 				.Where(value => !string.IsNullOrWhiteSpace(value)));
 			sessionInfo.ToolTip = full.Length == 0 ? null : full;
+		}
+		else if (_chat?.Record?.CoordinatedRun is { } run)
+		{
+			var role = CoordinatedRoleLabel(run.ActiveRole).ToUpperInvariant();
+			sessionInfo.Text = $"{role} | {_sessionModel}\r\n{ShortText.WorkspacePath(run.Profile.WorkspaceFolder)}";
+			sessionInfo.ToolTip = string.Join("\r\n", role, _sessionModel, run.Profile.WorkspaceFolder);
 		}
 		else
 		{
@@ -1369,6 +1392,42 @@ public partial class MainWindow : TurbolandWindow
 		SetSessionActive(false);
 	}
 
+	private async void OnCancelCoordinatedRun(object sender, RoutedEventArgs e)
+	{
+		if (YesNoDialog.Ask(
+			this,
+			"Exit the coordinated run and return to a regular session? "
+			+ "Partial work stays in the workspace, and the active conversation is retained.",
+			"Exit Coordinated Run"))
+		{
+			await ExitCoordinatedRunAsync();
+		}
+	}
+
+	private async Task ExitCoordinatedRunAsync()
+	{
+		var controller = _coordinatedRun;
+		var chat = _chat;
+		if (controller is null || chat is null)
+			return;
+
+		try
+		{
+			_sessionControl?.Dispose();
+			_sessionControl = null;
+			if (chat.IsWorking)
+				await chat.AbortAsync();
+			await controller.CancelAsync();
+			ReleaseCoordinatedInfrastructure();
+			_statusBase = "Coordinated run canceled..";
+			SetSessionActive(_chat is not null);
+		}
+		catch (Exception ex)
+		{
+			chat.AddNotice(NoticeFormatter.Status("error", "Could not exit the coordinated run: " + ex.Message));
+		}
+	}
+
 	private async Task OpenCoordinatedRunAsync(string? initialManifestPath = null)
 	{
 		var chat = _chat;
@@ -1448,6 +1507,7 @@ public partial class MainWindow : TurbolandWindow
 			ActivePhaseId = runnerState.ActivePhaseId,
 			ActiveRole = runnerState.ActiveRole,
 			Checkpoint = runnerState.Progress.Message,
+			StartedAt = DateTimeOffset.UtcNow,
 		};
 		record.CoordinatedRun = coordinated;
 		_sessionStore.Save(record);
@@ -1482,6 +1542,18 @@ public partial class MainWindow : TurbolandWindow
 
 	private void ConfigureCoordinatedRun(SessionRecord record)
 	{
+		if (_coordinatedRun is null && record.CoordinatedRun is { } savedRun)
+		{
+			_coordinatedRunClock.Start();
+			_statusBase = savedRun.Status switch
+			{
+				CoordinatedRunStatuses.Canceled => "Coordinated run canceled..",
+				CoordinatedRunStatuses.Completed => "Roadmap complete..",
+				_ => savedRun.ActiveRole == "orchestrator"
+					? $"Reviewing Phase {savedRun.ActivePhaseId}.."
+					: $"Implementing Phase {savedRun.ActivePhaseId}..",
+			};
+		}
 		_coordinatedRun?.Dispose();
 		var controller = new CoordinatedRunController(
 			_sessionStore,
@@ -1506,6 +1578,7 @@ public partial class MainWindow : TurbolandWindow
 		controller.Completed += () => Dispatcher.BeginInvoke(
 			new Action(CompleteCoordinatedRun));
 		_coordinatedRun = controller;
+		_coordinatedRunClock.Start();
 		if (_chat is not null)
 			controller.Attach(_chat);
 	}
@@ -1514,11 +1587,14 @@ public partial class MainWindow : TurbolandWindow
 	{
 		if (_coordinatedRun is null)
 			return;
+		var canceled = _coordinatedRun.Run.Status == CoordinatedRunStatuses.Canceled;
 		_chat?.AddNotice(NoticeFormatter.Status(
-			"complete",
-			$"Roadmap {_coordinatedRun.Run.RoadmapId} completed."));
+			canceled ? "stopped" : "complete",
+			canceled
+				? $"Coordinated run {_coordinatedRun.Run.RoadmapId} canceled. The regular session is available."
+				: $"Roadmap {_coordinatedRun.Run.RoadmapId} completed."));
 		ReleaseCoordinatedInfrastructure();
-		_statusBase = "Roadmap complete..";
+		_statusBase = canceled ? "Run canceled.." : "Roadmap complete..";
 		SetSessionActive(_chat is not null);
 	}
 
@@ -2668,14 +2744,16 @@ public partial class MainWindow : TurbolandWindow
 	/// </summary>
 	private void UpdateStatus()
 	{
-		if (!IsSessionActive)
+		if (!IsSessionActive && _chat is null)
 		{
 			SetStatusText("Start or resume a session to begin.");
 			return;
 		}
 
+		var coordinatedRun = _coordinatedRun?.Run ?? _chat?.Record?.CoordinatedRun;
+		var elapsed = coordinatedRun?.Elapsed(DateTimeOffset.UtcNow) ?? _chat?.OperationElapsed;
 		SetStatusText(FormatStatus(_statusBase, _ctxUsed, _ctxTotal, _aic, _showAic,
-			_chat?.Progress, _chat?.OperationElapsed));
+			_chat?.Progress, elapsed));
 	}
 
 	private void SetStatusText(string text)
@@ -2965,12 +3043,19 @@ public partial class MainWindow : TurbolandWindow
 		string argument,
 		ChatService chat)
 	{
-		if (_coordinatedRun is not null
+		var coordinated = _coordinatedRun is not null || chat.Record?.CoordinatedRun is { } savedRun
+			&& savedRun.Status is not (CoordinatedRunStatuses.Completed or CoordinatedRunStatuses.Canceled);
+		if (coordinated
 			&& command.Name is "/compact" or "/reset" or "/session" or "/phase-run" or "/past")
 		{
 			chat.AddNotice(NoticeFormatter.Status(
 				"managed",
 				"Pause the coordinated run before changing sessions or context."));
+			return;
+		}
+		if (!coordinated && command.Name == "/stop")
+		{
+			chat.AddNotice(NoticeFormatter.Status("stopped", "No coordinated run is active."));
 			return;
 		}
 		var args = new RoutedEventArgs();
@@ -2999,6 +3084,20 @@ public partial class MainWindow : TurbolandWindow
 				break;
 			case "/phase-run":
 				await OpenCoordinatedRunAsync(ResolvePhaseManifestArgument(argument));
+				break;
+			case "/stop":
+				if (!coordinated)
+				{
+					chat.AddNotice(NoticeFormatter.Status("stopped", "No coordinated run is active."));
+					break;
+				}
+				if (YesNoDialog.Ask(
+					this,
+					"Exit the coordinated run and return to a regular session? Partial work will be retained.",
+					"Exit Coordinated Run"))
+				{
+					await ExitCoordinatedRunAsync();
+				}
 				break;
 			case "/details":
 				ShowSessionDetails(chat);

@@ -71,6 +71,7 @@
                 <Separator/>
                 <MenuItem x:Name="menuCoordinatedRun" Header="Begin _Coordinated Run..." Click="OnCoordinatedRun"/>
                 <MenuItem x:Name="menuPauseCoordinatedRun" Header="_Pause Coordinated Run" Click="OnPauseCoordinatedRun"/>
+                <MenuItem x:Name="menuCancelCoordinatedRun" Header="_Exit Coordinated Run" Click="OnCancelCoordinatedRun"/>
                 <MenuItem x:Name="menuBackgroundTasks" Header="Background _Tasks" Click="OnBackgroundTasks"/>
                 <Separator/>
                 <!-- Saves what is on screen, not a re-render: the HTML is

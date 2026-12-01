@@ -1555,6 +1555,7 @@ internal static class CoreChecks
 			StatePath = Path.Combine(workspace.Workspace, "orchestration-state.json"),
 			Profile = options,
 			ProfileCustomizations = runCustomizations,
+			StartedAt = DateTimeOffset.UtcNow,
 			Status = CoordinatedRunStatuses.Suspended,
 			ActivePhaseId = "02",
 			ActiveRole = "executor",
@@ -1569,6 +1570,11 @@ internal static class CoreChecks
 		record.ContextWindowTokens = 131072;
 		workspace.Store.Save(record);
 		var loaded = workspace.Store.Load(record.SessionId);
+		Check.True(loaded.CoordinatedRun!.StartedAt > DateTimeOffset.MinValue,
+			"Persist the overall coordinated-run start time.");
+		var runClock = loaded.CoordinatedRun.StartedAt;
+		Check.Equal(TimeSpan.FromMinutes(12), loaded.CoordinatedRun.Elapsed(runClock.AddMinutes(12)),
+			"Calculate elapsed time from the coordinated-run start, not the current role context.");
 		Check.Equal(options.Mode, loaded.Options.Mode, "Restore the mode");
 		Check.Equal("", loaded.Options.ByokApiKey, "Do not restore keys from transcript metadata");
 		Check.Equal("first", loaded.Prompts.Single(), "Restore prompt history");
