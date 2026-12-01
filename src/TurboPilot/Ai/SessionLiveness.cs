@@ -22,7 +22,7 @@ internal static class SessionLiveness
 {
 	internal static readonly TimeSpan ProgressInterval = TimeSpan.FromSeconds(15);
 	internal static readonly TimeSpan KeepAliveInterval = TimeSpan.FromMinutes(4);
-	internal static readonly TimeSpan TurnStallWarning = TimeSpan.FromMinutes(2);
+	internal static readonly TimeSpan TurnStallWarning = TimeSpan.FromMinutes(60);
 
 	private static readonly HttpClient Http = new()
 	{
