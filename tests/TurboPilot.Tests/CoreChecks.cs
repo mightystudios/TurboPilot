@@ -25,6 +25,7 @@ internal static class CoreChecks
 	public static async Task RunAsync()
 	{
 		CheckContextTiers();
+		CheckByokProfileStore();
 		await CheckOpenAiModelQueryAsync();
 		CheckConfiguration();
 		CheckBundledCustomizationDiscovery();
@@ -55,6 +56,52 @@ internal static class CoreChecks
 		await CheckToolRowsAsync();
 		CheckHistoryAndStatus();
 		Console.WriteLine("PASS configuration, history storage, questions, streaming events, tool rows, usage, prompt navigation, and external tools");
+	}
+
+	private static void CheckByokProfileStore()
+	{
+		var directory = Path.Combine(Path.GetTempPath(), "TurboPilot-ByokProfiles-" + Guid.NewGuid().ToString("N"));
+		try
+		{
+			var store = new ByokProfileStore(directory);
+			var first = store.Save("Cloud One", "https://api.example.test/v1", "secret-token", "https://account.example.test");
+			var second = store.Save("Local", "http://127.0.0.1:11434/v1", "", "");
+			Check.Equal(2, store.List().Count, "Save multiple provider configurations.");
+			Check.Equal("secret-token", store.List().Single(profile => profile.Id == first.Id).ApiKey,
+				"Recover the current user's protected API key.");
+			var savedText = File.ReadAllText(Path.Combine(directory, first.Id + ".json"));
+			Check.True(!savedText.Contains("secret-token", StringComparison.Ordinal),
+				"Do not store the API key as readable text.");
+			var updated = store.SaveToFile(
+				Path.Combine(directory, first.Id + ".json"),
+				"Cloud One",
+				"https://api-updated.example.test/v1",
+				"new-token",
+				"https://dashboard.example.test",
+				first.Id);
+			Check.Equal(first.Id, updated.Id, "Saving over a profile file preserves its identifier.");
+			Check.Equal(2, store.List().Count, "Updating a profile keeps the count unchanged.");
+			var created = store.SaveToFile(
+				Path.Combine(directory, Guid.NewGuid().ToString("N") + ".json"),
+				"Another cloud",
+				"https://another.example.test/v1",
+				"",
+				"");
+			Check.Equal(3, store.List().Count, "Save As creates a separately discoverable profile file.");
+			Check.Throws<InvalidOperationException>(() => store.SaveToFile(
+				Path.Combine(directory, "..", "outside.json"), "Bad", "https://api.example.test", "", ""));
+			Check.Throws<InvalidOperationException>(() => store.Save("bad", "https://api.example.test", "", "file:///private"));
+			store.Delete(second.Id);
+			Check.Equal(2, store.List().Count, "Delete the selected provider configuration.");
+			store.Delete(created.Id);
+			Check.Equal(1, store.List().Count, "Delete the saved-as provider configuration.");
+			Check.True(!Directory.Exists(Path.Combine(directory, "..", "workspace")),
+				"Profile storage is an independent app-data location, not a workspace path.");
+		}
+		finally
+		{
+			if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+		}
 	}
 
 	private static async Task CheckTurnInterruptionDeadlineAsync()

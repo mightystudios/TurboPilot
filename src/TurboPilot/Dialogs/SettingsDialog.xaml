@@ -4,7 +4,7 @@
 	xmlns:ctl="clr-namespace:TurbolandTheme.Wpf.Controls;assembly=TurbolandTheme.Wpf"
 	x:Class="TurboPilot.Dialogs.SettingsDialog"
 	Title="SESSION SETTINGS"
-	Width="920" Height="430" MinWidth="920" MinHeight="430">
+	Width="920" Height="560" MinWidth="920" MinHeight="560">
 
     <!-- Session settings: workspace folder, model service selection, the
 	options read back from the service, and the toggles that shape how a
@@ -41,6 +41,24 @@
 							ToolTip="Any OpenAI-compatible server addressed by a URL (Lemonade, Ollama, vLLM, Foundry Local, ...)"/>
                 </StackPanel>
 
+                <Grid x:Name="gridByokProfiles" Margin="0,8,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="Saved configurations:" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <ComboBox x:Name="comboByokProfile" Grid.Column="1" VerticalAlignment="Center"
+                            DisplayMemberPath="Name" SelectionChanged="OnByokProfileChanged"
+                            ToolTip="Saved locally on this PC, outside your workspaces and repositories"/>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="8,0,0,0">
+                        <Button x:Name="buttonSaveByokProfile" Content="Save As..." Width="100"
+                                Click="OnSaveByokProfile" ToolTip="Save the current provider settings for reuse"/>
+                        <Button x:Name="buttonDeleteByokProfile" Content="Delete" Width="80"
+                                Margin="8,0,0,0" Click="OnDeleteByokProfile" ToolTip="Delete the selected saved configuration"/>
+                    </StackPanel>
+                </Grid>
+
                 <!-- Endpoint parts. Enabled only while BYOK is selected. -->
                 <Grid x:Name="gridByokFields" Margin="0,8,0,0">
                     <Grid.ColumnDefinitions>
@@ -76,6 +94,18 @@
 							ToolTip="Bearer token sent with the request. Local servers usually accept anything."/>
                 </Grid>
 
+                <Grid Margin="0,8,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="Dashboard URL:" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBox x:Name="textBoxByokDashboardUrl" Grid.Column="1" VerticalAlignment="Center"
+                            ToolTip="Optional account or service dashboard URL"/>
+                    <Button x:Name="buttonOpenByokDashboard" Grid.Column="2" Content="Open" Width="80"
+                            Margin="8,0,0,0" Click="OnOpenByokDashboard" ToolTip="Open the configured dashboard in your browser"/>
+                </Grid>
                 <TextBlock x:Name="textEndpointPreview" Margin="0,6,0,0"
 						TextWrapping="Wrap"/>
             </StackPanel>

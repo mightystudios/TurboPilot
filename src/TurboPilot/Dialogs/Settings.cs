@@ -1,5 +1,8 @@
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace TurboPilot.Dialogs;
 
@@ -40,7 +43,30 @@ public sealed class Settings
 	public string ByokEndpoint { get; set; } = "";
 
 	/// <summary>API key sent to the BYOK server. Unused for the CLI provider.</summary>
+	[JsonIgnore]
 	public string ByokApiKey { get; set; } = "";
+
+	[JsonPropertyName("ByokApiKeyProtected")]
+	public string ProtectedByokApiKey { get; set; } = "";
+
+	[JsonPropertyName("ByokApiKey")]
+	public string LegacyByokApiKey
+	{
+		get => "";
+		set
+		{
+			if (string.IsNullOrEmpty(value)) return;
+			LegacyByokApiKeyLoaded = true;
+			ProtectedByokApiKey = Convert.ToBase64String(ProtectedData.Protect(
+				Encoding.UTF8.GetBytes(value), null, DataProtectionScope.CurrentUser));
+		}
+	}
+
+	[JsonIgnore]
+	private bool LegacyByokApiKeyLoaded { get; set; }
+
+	/// <summary>Optional account or service dashboard URL associated with BYOK settings.</summary>
+	public string ByokDashboardUrl { get; set; } = "";
 
 	/// <summary>Model id selected in the Settings dialog, if any.</summary>
 	public string SelectedModel { get; set; } = "";
@@ -72,6 +98,24 @@ public sealed class Settings
 	/// </summary>
 	public bool PlaySounds { get; set; } = true;
 
+	internal static string UnprotectApiKey(Settings settings)
+	{
+		if (settings.LegacyByokApiKeyLoaded)
+			return Encoding.UTF8.GetString(ProtectedData.Unprotect(
+				Convert.FromBase64String(settings.ProtectedByokApiKey), null, DataProtectionScope.CurrentUser));
+		if (string.IsNullOrEmpty(settings.ProtectedByokApiKey))
+			return "";
+		try
+		{
+			return Encoding.UTF8.GetString(ProtectedData.Unprotect(
+				Convert.FromBase64String(settings.ProtectedByokApiKey), null, DataProtectionScope.CurrentUser));
+		}
+		catch (Exception ex) when (ex is CryptographicException or FormatException)
+		{
+			return "";
+		}
+	}
+
 	/// <summary>
 	/// Loads settings from disk. Returns a default instance if the file
 	/// doesn't exist or fails to parse.
@@ -84,8 +128,9 @@ public sealed class Settings
 				return new Settings();
 
 			var json = File.ReadAllText(SettingsPath);
-			var settings = JsonSerializer.Deserialize<Settings>(json);
-			return settings ?? new Settings();
+			var settings = JsonSerializer.Deserialize<Settings>(json) ?? new Settings();
+			settings.ByokApiKey = UnprotectApiKey(settings);
+			return settings;
 		}
 		catch
 		{
@@ -99,6 +144,11 @@ public sealed class Settings
 	/// </summary>
 	public void Save()
 	{
+		ProtectedByokApiKey = string.IsNullOrEmpty(ByokApiKey)
+			? ""
+			: Convert.ToBase64String(ProtectedData.Protect(
+				Encoding.UTF8.GetBytes(ByokApiKey), null, DataProtectionScope.CurrentUser));
+		LegacyByokApiKey = "";
 		var directory = Path.GetDirectoryName(SettingsPath);
 		if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
 		{

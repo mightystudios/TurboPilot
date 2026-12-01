@@ -102,6 +102,8 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 
 	// The workspace whose permissions are in force, or null for app defaults.
 	private readonly string? _activeWorkspacePath;
+	private readonly ByokProfileStore _byokProfileStore = new();
+	private readonly Func<System.Windows.Forms.SaveFileDialog, System.Windows.Forms.DialogResult> _showByokSaveDialog;
 
 	// The running session's options, or null when none is running. Begin Session either applies
 	// the changes to it or replaces it, and the confirmation says which.
@@ -115,9 +117,16 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 	private static readonly Brush DefaultStatusBrush =
 		new SolidColorBrush(Color.FromRgb(148, 148, 148));
 
-	public SettingsDialog(string? activeWorkspacePath, ChatSessionOptions? currentSession)
+	internal SettingsDialog(
+		string? activeWorkspacePath,
+		ChatSessionOptions? currentSession,
+		ByokProfileStore? byokProfileStore = null,
+		Func<System.Windows.Forms.SaveFileDialog, System.Windows.Forms.DialogResult>? showByokSaveDialog = null)
 	{
 		_activeWorkspacePath = activeWorkspacePath;
+		_byokProfileStore = byokProfileStore ?? new ByokProfileStore();
+		_showByokSaveDialog = showByokSaveDialog ?? (dialog => dialog.ShowDialog(
+			new Win32Window(new WindowInteropHelper(this).Handle)));
 		_currentSession = currentSession;
 		InitializeComponent();
 
@@ -135,6 +144,8 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 		textBoxPort.Text = port;
 		textBoxPath.Text = path;
 		textBoxApiKey.Text = settings.ByokApiKey;
+		textBoxByokDashboardUrl.Text = settings.ByokDashboardUrl;
+		RefreshByokProfiles();
 
 		checkApplyInstructions.IsChecked = settings.ApplyInstructions;
 		checkPreloadSkills.IsChecked = settings.PreloadSkills;
@@ -202,9 +213,109 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 		UpdateBeginCaption();
 	}
 
+	private void OnByokProfileChanged(object sender, SelectionChangedEventArgs e)
+	{
+		if (_suppressEvents || comboByokProfile.SelectedItem is not ByokProfileStore.Profile profile)
+			return;
+
+		SplitEndpoint(profile.Endpoint, out var host, out var port, out var path);
+		_suppressEvents = true;
+		textBoxHost.Text = host;
+		textBoxPort.Text = port;
+		textBoxPath.Text = path;
+		textBoxApiKey.Text = profile.ApiKey;
+		textBoxByokDashboardUrl.Text = profile.DashboardUrl;
+		_suppressEvents = false;
+		UpdateEndpointPreview();
+		UpdateBeginCaption();
+		_ = QueryServiceAsync();
+	}
+
+	private void RefreshByokProfiles(string? selectId = null)
+	{
+		_suppressEvents = true;
+		var profiles = _byokProfileStore.List();
+		comboByokProfile.ItemsSource = profiles;
+		comboByokProfile.SelectedItem = profiles.FirstOrDefault(profile => profile.Id == selectId);
+		buttonDeleteByokProfile.IsEnabled = comboByokProfile.SelectedItem is ByokProfileStore.Profile;
+		_suppressEvents = false;
+	}
+
+	private void OnSaveByokProfile(object sender, RoutedEventArgs e)
+	{
+		if (!TryBuildEndpoint(out var endpoint, out var error))
+		{
+			SetStatus(error, isError: true);
+			return;
+		}
+
+		try
+		{
+			Directory.CreateDirectory(_byokProfileStore.DirectoryPath);
+			var dialog = new System.Windows.Forms.SaveFileDialog
+			{
+				Title = "Save BYOK Configuration",
+				InitialDirectory = _byokProfileStore.DirectoryPath,
+				FileName = "New configuration.json",
+				DefaultExt = ".json",
+				AddExtension = true,
+				Filter = "BYOK configurations (*.json)|*.json",
+				OverwritePrompt = true,
+			};
+			if (_showByokSaveDialog(dialog) != System.Windows.Forms.DialogResult.OK)
+				return;
+
+			var name = Path.GetFileNameWithoutExtension(dialog.FileName);
+			var profile = _byokProfileStore.SaveToFile(
+				dialog.FileName,
+				name,
+				endpoint,
+				textBoxApiKey.Text,
+				textBoxByokDashboardUrl.Text);
+			RefreshByokProfiles(profile.Id);
+			SetStatus($"Saved '{profile.Name}' on this PC.", isError: false);
+		}
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+		{
+			SetStatus("Could not save configuration: " + ex.Message, isError: true);
+		}
+	}
+
+	private void OnDeleteByokProfile(object sender, RoutedEventArgs e)
+	{
+		if (comboByokProfile.SelectedItem is not ByokProfileStore.Profile profile)
+			return;
+		try
+		{
+			_byokProfileStore.Delete(profile.Id);
+			RefreshByokProfiles();
+			SetStatus($"Deleted '{profile.Name}'.", isError: false);
+		}
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+		{
+			SetStatus("Could not delete configuration: " + ex.Message, isError: true);
+		}
+	}
+
+	private void OnOpenByokDashboard(object sender, RoutedEventArgs e)
+	{
+		var value = textBoxByokDashboardUrl.Text.Trim();
+		if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)
+			|| uri.Scheme is not ("http" or "https")
+			|| !string.IsNullOrEmpty(uri.UserInfo))
+		{
+			SetStatus("Enter a valid HTTP or HTTPS dashboard URL.", isError: true);
+			return;
+		}
+		Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+	}
+
 	private void UpdateServiceFields()
 	{
 		var byok = IsByok;
+		gridByokProfiles.IsEnabled = byok;
+		textBoxByokDashboardUrl.IsEnabled = byok;
+		buttonOpenByokDashboard.IsEnabled = byok;
 		foreach (var child in FindByokInputControls())
 			child.IsEnabled = byok;
 		textEndpointPreview.Visibility = byok ? Visibility.Visible : Visibility.Collapsed;
@@ -621,7 +732,10 @@ public partial class SettingsDialog : TurbolandFloatingDialog
 		// so what the fields hold is kept whichever provider won.
 		if (TryBuildEndpoint(out var endpoint, out _))
 			settings.ByokEndpoint = endpoint;
-		settings.ByokApiKey = textBoxApiKey.Text.Trim();
+		if (IsByok || string.IsNullOrWhiteSpace(settings.ByokApiKey))
+			settings.ByokApiKey = textBoxApiKey.Text.Trim();
+		if (IsByok || string.IsNullOrWhiteSpace(settings.ByokDashboardUrl))
+			settings.ByokDashboardUrl = textBoxByokDashboardUrl.Text.Trim();
 		settings.SelectedModel = SelectedModel;
 		settings.SelectedFusionTier = SelectedFusionTier;
 		settings.SelectedContextTier = SelectedContextTier;
