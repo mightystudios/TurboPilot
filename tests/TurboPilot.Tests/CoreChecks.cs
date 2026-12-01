@@ -1939,6 +1939,20 @@ internal static class CoreChecks
 
 	private static async Task CheckTurnStallDetectionAsync()
 	{
+		var checkTime = DateTimeOffset.UtcNow;
+		Check.True(!SessionLiveness.IsToolCpuCheckDue(checkTime, checkTime.AddMinutes(9)),
+			"Do not poll shell CPU before the configured monitoring interval.");
+		Check.True(SessionLiveness.IsToolCpuCheckDue(checkTime, checkTime.AddMinutes(10)),
+			"Poll shell CPU when its monitoring interval elapses.");
+		Check.True(!SessionLiveness.IsTaskRefreshDue(checkTime, checkTime.AddSeconds(59))
+			&& SessionLiveness.IsTaskRefreshDue(checkTime, checkTime.AddMinutes(1)),
+			"Refresh shell task identities occasionally instead of at each progress tick.");
+		Check.True(SessionLiveness.HasCpuActivity(TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(11)),
+			"Increasing process CPU time means the shell is still doing work.");
+		Check.True(!SessionLiveness.HasCpuActivity(TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10))
+			&& !SessionLiveness.HasCpuActivity(null, TimeSpan.FromMilliseconds(10)),
+			"Require a later CPU sample before treating a process as active.");
+
 		await using var chat = new ChatService();
 		var notices = new StringBuilder();
 		chat.TranscriptReceived += text => notices.Append(text);
@@ -1965,9 +1979,20 @@ internal static class CoreChecks
 		Check.Equal(2, StallNotices(notices.ToString()), "New activity must re-arm the stall notice.");
 
 		chat.HandleSessionEvent(SessionEvent.FromJson("""{"type":"tool.execution_start","data":{"toolCallId":"stall-tool","toolName":"shell","arguments":{"command":"build"}}}"""));
+		var shellCheckTime = DateTimeOffset.UtcNow;
+		Check.True(!chat.ObserveShellCpuSample(1234, running: true, TimeSpan.FromMilliseconds(10), shellCheckTime),
+			"An initial process sample only establishes its CPU baseline.");
+		Check.True(chat.ObserveShellCpuSample(1234, running: true, TimeSpan.FromMilliseconds(20), shellCheckTime.AddMinutes(10)),
+			"A still-running shell process with increasing CPU time counts as progress.");
 		Check.True(!chat.IsTurnStalled, "A running tool command is progress, not a stall.");
 		await Task.Delay(140);
 		Check.True(!chat.IsTurnStalled, "A running tool must stay exempt from the stall clock.");
+		Check.True(!chat.ObserveShellCpuSample(1234, running: true, TimeSpan.FromMilliseconds(20), shellCheckTime.AddMinutes(19)),
+			"Unchanged process CPU time does not extend the stall clock.");
+		Check.True(chat.ObserveShellCpuSample(1234, running: true, TimeSpan.FromMilliseconds(21), shellCheckTime.AddMinutes(20)),
+			"Increasing process CPU time resets the stall clock at the next check.");
+		Check.True(!chat.ObserveShellCpuSample(1234, running: false, TimeSpan.FromMilliseconds(22), shellCheckTime.AddMinutes(30)),
+			"An exited shell process is not active progress.");
 		await chat.NoticeTurnStallIfDueAsync();
 		Check.Equal(2, StallNotices(notices.ToString()), "A running tool must not be reported as a stall.");
 		chat.HandleSessionEvent(SessionEvent.FromJson("""{"type":"tool.execution_complete","data":{"toolCallId":"stall-tool","success":true,"result":{"content":"build complete"}}}"""));

@@ -22,7 +22,18 @@ internal static class SessionLiveness
 {
 	internal static readonly TimeSpan ProgressInterval = TimeSpan.FromSeconds(15);
 	internal static readonly TimeSpan KeepAliveInterval = TimeSpan.FromMinutes(4);
+	internal static readonly TimeSpan ToolCpuCheckInterval = TimeSpan.FromMinutes(10);
+	internal static readonly TimeSpan ShellTaskRefreshInterval = TimeSpan.FromMinutes(1);
 	internal static readonly TimeSpan TurnStallWarning = TimeSpan.FromMinutes(60);
+
+	internal static bool HasCpuActivity(TimeSpan? previous, TimeSpan current) =>
+		previous is { } prior && current > prior;
+
+	internal static bool IsToolCpuCheckDue(DateTimeOffset previousCheck, DateTimeOffset now) =>
+		now - previousCheck >= ToolCpuCheckInterval;
+
+	internal static bool IsTaskRefreshDue(DateTimeOffset previousRefresh, DateTimeOffset now) =>
+		now - previousRefresh >= ShellTaskRefreshInterval;
 
 	private static readonly HttpClient Http = new()
 	{

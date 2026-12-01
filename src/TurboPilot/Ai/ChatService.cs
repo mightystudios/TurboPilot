@@ -74,6 +74,9 @@ public sealed partial class ChatService : IAsyncDisposable
 	private string? _failureMessage;
 	private bool _sessionIdlePending;
 	private bool _turnStallNotified;
+	private DateTimeOffset _lastShellCpuCheckAt;
+	private DateTimeOffset _lastShellTaskRefreshAt;
+	private readonly Dictionary<int, ShellCpuSample> _shellCpuSamples = [];
 	private Func<ShellAuthenticationRequest, CancellationToken, Task<ShellAuthenticationResponse>>?
 		_shellAuthenticationHandler;
 	private static readonly TimeSpan TurnInterruptDeadline = TimeSpan.FromSeconds(5);
@@ -95,10 +98,14 @@ public sealed partial class ChatService : IAsyncDisposable
 		public bool ShellOutputTruncated { get; set; }
 		public bool IsCompleted { get; set; }
 		public bool CompletionReported { get; set; }
+		public DateTimeOffset StartedAt { get; set; } = DateTimeOffset.UtcNow;
+		public string? ShellCommand { get; set; }
+		public int? ShellProcessId { get; set; }
 		public string CompletionState { get; set; } = "running";
 		public string CompletionOutcome { get; set; } = "";
 	}
 	private sealed record ToolShellChunk(string Stream, string Text);
+	private sealed record ShellCpuSample(TimeSpan TotalProcessorTime, DateTimeOffset CapturedAt);
 	private readonly Dictionary<string, ToolRecord> _toolCalls = [];
 	private const int MaxLiveToolOutputChars = 64 * 1024;
 	private const string LiveToolOutputTruncated = "[... earlier shell output omitted ...]\r\n";
@@ -176,8 +183,134 @@ public sealed partial class ChatService : IAsyncDisposable
 	private bool IsTurnStalledCore(DateTimeOffset now) =>
 		_isWorking
 		&& _questions.Count == 0
-		&& !_toolCalls.Values.Any(call => !call.IsCompleted)
 		&& now - _lastSubstantiveActivityAt >= TurnStallWarning;
+
+	internal bool ObserveShellCpuSample(int processId, bool running, TimeSpan cpuTime, DateTimeOffset now)
+	{
+		lock (_sync)
+		{
+			if (!running)
+			{
+				_shellCpuSamples.Remove(processId);
+				return false;
+			}
+
+			var hasCpuActivity = _shellCpuSamples.TryGetValue(processId, out var previous)
+				&& SessionLiveness.HasCpuActivity(previous.TotalProcessorTime, cpuTime);
+			_shellCpuSamples[processId] = new ShellCpuSample(cpuTime, now);
+			if (hasCpuActivity)
+			{
+				_lastSubstantiveActivityAt = now;
+				_turnStallNotified = false;
+			}
+			return hasCpuActivity;
+		}
+	}
+
+#pragma warning disable GHCP001
+	private async Task RefreshActiveShellCpuWorkAsync(DateTimeOffset now, CancellationToken cancellationToken)
+	{
+		CopilotSession? session;
+		ToolRecord[] calls;
+		lock (_sync)
+		{
+			if (!SessionLiveness.IsToolCpuCheckDue(_lastShellCpuCheckAt, now))
+				return;
+			_lastShellCpuCheckAt = now;
+			session = _session;
+			calls = _toolCalls.Values.Where(call => !call.IsCompleted
+				&& call.ShellCommand is not null).ToArray();
+			if (calls.Length == 0)
+			{
+				_shellCpuSamples.Clear();
+				return;
+			}
+		}
+		if (session is null || calls.Length == 0)
+			return;
+
+#pragma warning disable GHCP001
+		GitHub.Copilot.Rpc.TaskList listed;
+		try
+		{
+			bool refresh;
+			lock (_sync)
+			{
+				refresh = SessionLiveness.IsTaskRefreshDue(
+					_lastShellTaskRefreshAt, now);
+				if (refresh)
+					_lastShellTaskRefreshAt = now;
+			}
+			if (refresh)
+				await session.Rpc.Tasks.RefreshAsync(cancellationToken).ConfigureAwait(false);
+			listed = await session.Rpc.Tasks.ListAsync(cancellationToken).ConfigureAwait(false);
+		}
+		catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException
+			or System.ComponentModel.Win32Exception or IOException or JsonException
+			or OperationCanceledException or UnauthorizedAccessException)
+		{
+			return;
+		}
+
+		var shellTasks = listed.Tasks
+			.Where(task => task is GitHub.Copilot.Rpc.TaskInfoShell shell
+				&& shell.Status.Value == "running" && shell.Pid is > 0 and <= int.MaxValue)
+			.Cast<GitHub.Copilot.Rpc.TaskInfoShell>()
+			.ToArray();
+		var matched = new Dictionary<ToolRecord, int>();
+		foreach (var call in calls)
+		{
+			var command = NormalizeShellCommand(call.ShellCommand);
+			if (command.Length == 0)
+				continue;
+			var task = shellTasks.Where(task => ShellCommandMatches(task.Command, command))
+				.OrderBy(task => Math.Abs((task.StartedAt - call.StartedAt).Ticks))
+				.FirstOrDefault();
+			if (task?.Pid is { } processId)
+				matched[call] = (int)processId;
+		}
+#pragma warning restore GHCP001
+
+		lock (_sync)
+		{
+			if (!ReferenceEquals(_session, session) || !_isWorking)
+				return;
+			foreach (var call in calls)
+				call.ShellProcessId = matched.GetValueOrDefault(call);
+			var activeProcessIds = matched.Values.ToHashSet();
+			foreach (var processId in _shellCpuSamples.Keys.Where(id => !activeProcessIds.Contains(id)).ToArray())
+				_shellCpuSamples.Remove(processId);
+		}
+
+		foreach (var processId in matched.Values.Distinct())
+		{
+			try
+			{
+				using var process = Process.GetProcessById(processId);
+				var cpuTime = process.TotalProcessorTime;
+				if (process.HasExited)
+					continue;
+				ObserveShellCpuSample(processId, running: true, cpuTime, now);
+			}
+			catch (Exception ex) when (ex is ArgumentException or InvalidOperationException
+				or System.ComponentModel.Win32Exception or PlatformNotSupportedException)
+			{
+				lock (_sync) _shellCpuSamples.Remove(processId);
+			}
+		}
+	}
+
+	private static bool ShellCommandMatches(string? taskCommand, string toolCommand)
+	{
+		var task = NormalizeShellCommand(taskCommand);
+		var command = NormalizeShellCommand(toolCommand);
+		return task == command || task.EndsWith(" " + command, StringComparison.OrdinalIgnoreCase);
+	}
+
+	private static string NormalizeShellCommand(string? command) =>
+		string.Join(" ", (command ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+#pragma warning restore GHCP001
+
 	public string? FailureMessage
 	{
 		get { lock (_sync) return _failureMessage; }
@@ -762,10 +895,11 @@ public sealed partial class ChatService : IAsyncDisposable
 			{
 				var reportProgress = false;
 				var keepAliveDue = false;
-				var stallDue = false;
+				var checkShellCpu = false;
+				var waitingForUser = false;
 				lock (_sync)
 				{
-					var waitingForUser = _questions.Count > 0;
+					waitingForUser = _questions.Count > 0;
 					reportProgress = _connecting || _isWorking || _isWarming;
 					keepAliveDue = _session is not null
 						&& !_connecting
@@ -775,8 +909,15 @@ public sealed partial class ChatService : IAsyncDisposable
 						&& Stopwatch.GetElapsedTime(_lastActivity) >= SessionLiveness.KeepAliveInterval;
 					if (keepAliveDue)
 						_lastActivity = Stopwatch.GetTimestamp();
-					stallDue = IsTurnStalledCore(DateTimeOffset.UtcNow) && !_turnStallNotified;
+					checkShellCpu = _isWorking && !waitingForUser;
 				}
+
+				if (checkShellCpu)
+					await RefreshActiveShellCpuWorkAsync(DateTimeOffset.UtcNow, _lifetime.Token).ConfigureAwait(false);
+
+				bool stallDue;
+				lock (_sync)
+					stallDue = IsTurnStalledCore(DateTimeOffset.UtcNow) && !_turnStallNotified;
 
 				if (reportProgress)
 					StateChanged?.Invoke();
@@ -1644,7 +1785,11 @@ public sealed partial class ChatService : IAsyncDisposable
 		var row = NoticeFormatter.Tool(name, described.Headline, described.Body);
 		lock (_sync)
 		{
-			_toolCalls[id] = new ToolRecord(name, described.Headline, described.Body);
+			var call = new ToolRecord(name, described.Headline, described.Body)
+			{
+				ShellCommand = name is "shell" or "powershell" or "local_shell" ? shellCommand : null,
+			};
+			_toolCalls[id] = call;
 			EmitTranscript("\r\n" + row.Text + "\r\n\r\n", id, "\r\n\r\n" + row.Rendered + "\r\n\r\n");
 		}
 	}
