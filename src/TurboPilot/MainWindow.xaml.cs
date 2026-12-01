@@ -2839,6 +2839,7 @@ public partial class MainWindow : TurbolandWindow
 	{
 		var chat = _chat;
 		if (chat is null) return;
+		ClearNotice();
 
 		try { await chat.AbortAsync(); }
 		catch (Exception ex)
@@ -2859,6 +2860,7 @@ public partial class MainWindow : TurbolandWindow
 	{
 		var chat = _chat;
 		if (chat is null || _sessionChanging || _closing) return;
+		ClearNotice();
 
 		var text = GetInputText();
 		if (string.IsNullOrWhiteSpace(text) && _attachments.Count == 0) return;
@@ -3492,6 +3494,13 @@ public partial class MainWindow : TurbolandWindow
 
 	private void OnOpenVsCode(object sender, RoutedEventArgs e) =>
 		OpenTool("VS Code", ExternalTools.BuildVsCode);
+
+	private void ClearNotice()
+	{
+		noticeTextBlock.Text = "";
+		noticeTextBlock.ToolTip = null;
+		noticeTextBlock.Visibility = Visibility.Collapsed;
+	}
 
 	private void ShowNotice(string text)
 	{

@@ -724,6 +724,28 @@ internal static class UiChecks
 			await starting.WaitAsync(TimeSpan.FromSeconds(45));
 			Check.True(window.IsSessionActive && Status(window).StartsWith("Ready.."), "Enable a fully started session.");
 			Check.True(Control<Button>(window, "buttonSend").IsEnabled, "Enable Send after startup.");
+			var notice = Control<TextBlock>(window, "noticeTextBlock");
+			var noticeSendReply = new LocalProvider.Reply("Notice send completed.");
+			provider.Replies.Enqueue(noticeSendReply);
+			Invoke(window, "ShowNotice", "Cannot preview image attachment: fixture.png");
+			SetInput(window, "send after old preview error");
+			Click(window, "buttonSend");
+			Check.True(notice.Visibility == Visibility.Collapsed && notice.Text.Length == 0,
+				"A valid Send clears stale attachment and error notices immediately.");
+			await noticeSendReply.Started.Task.WaitAsync(TimeSpan.FromSeconds(15));
+			await Check.UntilAsync(() => window.OutputText.Contains("Notice send completed."),
+				"The notice-clearing Send fixture did not complete.");
+			var noticeStopReply = new LocalProvider.Reply("Notice stop fixture.", Hold: true);
+			provider.Replies.Enqueue(noticeStopReply);
+			SetInput(window, "start notice stop fixture");
+			Click(window, "buttonSend");
+			await noticeStopReply.Started.Task.WaitAsync(TimeSpan.FromSeconds(15));
+			Invoke(window, "ShowNotice", "Cannot preview image attachment: stop-fixture.png");
+			Click(window, "buttonStop");
+			Check.True(notice.Visibility == Visibility.Collapsed && notice.Text.Length == 0,
+				"Stop clears stale attachment and error notices immediately.");
+			noticeStopReply.Release.TrySetResult();
+			await Check.UntilAsync(() => Status(window).StartsWith("Ready.."), "Notice stop fixture did not stop.");
 			Check.True(!Status(window).Contains("AiC="), "Do not show cloud credits for a local provider.");
 			Check.Equal("C_hange Session...", Control<MenuItem>(window, "menuNewSession").Header, "Offer to change the session once one is running");
 			Check.True(Control<MenuItem>(window, "menuCompactContext").IsEnabled
@@ -799,6 +821,9 @@ internal static class UiChecks
 			await Check.UntilAsync(
 				() => Status(window).StartsWith("Working.."),
 				"The replaceable UI turn did not start.");
+			ShowNotice(window, "clear this prior notice");
+			Check.True(notice.Visibility == Visibility.Visible,
+				"Show a pending notice before a user operation.");
 			Check.True(
 				Control<Button>(window, "buttonSend").IsEnabled
 				&& Control<Button>(window, "buttonStop").IsEnabled
@@ -810,6 +835,8 @@ internal static class UiChecks
 			{
 				SetInput(window, "replace the active UI turn");
 				Click(window, "buttonSend");
+				Check.True(notice.Visibility == Visibility.Collapsed && notice.Text.Length == 0,
+					"Sending clears notices from the area below the input before doing the work.");
 				await replacement.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
 				await Check.UntilAsync(
 					() => Status(window).StartsWith("Ready..")
@@ -828,7 +855,10 @@ internal static class UiChecks
 			await heldForStop.Started.Task.WaitAsync(TimeSpan.FromSeconds(15));
 			try
 			{
+				ShowNotice(window, "clear this prior stop notice");
 				Click(window, "buttonStop");
+				Check.True(notice.Visibility == Visibility.Collapsed && notice.Text.Length == 0,
+					"Stopping clears notices from the area below the input before aborting the turn.");
 				await Check.UntilAsync(
 					() => Status(window).StartsWith("Ready..")
 						&& Control<Button>(window, "buttonSend").IsEnabled,
@@ -3245,6 +3275,8 @@ internal static class UiChecks
 
 	private static Task InvokeTask(object owner, string name, params object?[] arguments) =>
 		(Task)Invoke(owner, name, arguments)!;
+
+	private static void ShowNotice(MainWindow window, string text) => Invoke(window, "ShowNotice", text);
 
 	private static void Click(FrameworkElement owner, string name) =>
 		Control<Button>(owner, name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
