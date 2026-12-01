@@ -72,6 +72,7 @@ public partial class MainWindow : TurbolandWindow
 	};
 	private readonly List<string> _attachments = new();
 	private readonly HashSet<string> _temporaryAttachments = new(StringComparer.OrdinalIgnoreCase);
+	private readonly HashSet<string> _inFlightAttachments = new(StringComparer.OrdinalIgnoreCase);
 	private readonly Dictionary<string, FrameworkElement> _imagePreviews =
 		new(StringComparer.OrdinalIgnoreCase);
 	private double _imagePreviewHeight = DefaultImagePreviewHeight;
@@ -576,7 +577,8 @@ public partial class MainWindow : TurbolandWindow
 		}
 
 		foreach (var path in _temporaryAttachments
-			.Where(path => !_attachments.Contains(path, StringComparer.OrdinalIgnoreCase))
+			.Where(path => !_attachments.Contains(path, StringComparer.OrdinalIgnoreCase)
+				&& !_inFlightAttachments.Contains(path))
 			.ToArray())
 		{
 			_temporaryAttachments.Remove(path);
@@ -2902,8 +2904,12 @@ public partial class MainWindow : TurbolandWindow
 		ReturnOutputToPresent();
 		var attachments = resolution.Attachments.ToArray();
 		var directAttachments = _attachments.ToArray();
+		var temporaryAttachments = attachments
+			.Where(path => _temporaryAttachments.Contains(path))
+			.ToArray();
+		_inFlightAttachments.UnionWith(temporaryAttachments);
 		richTextBoxInput.Document.Blocks.Clear();
-		_attachments.Clear();
+		_attachments.RemoveAll(path => directAttachments.Contains(path, StringComparer.OrdinalIgnoreCase));
 		UpdateAttachmentButton();
 		BeginSendingInput();
 		Sounds.PlayPromptSent();
@@ -2933,6 +2939,9 @@ public partial class MainWindow : TurbolandWindow
 		}
 		finally
 		{
+			foreach (var path in temporaryAttachments)
+				_inFlightAttachments.Remove(path);
+			PruneImagePreviews();
 			EndSendingInput();
 		}
 	}

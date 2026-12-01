@@ -762,7 +762,7 @@ internal static class UiChecks
 			CheckPastSessionsDelete(application, window, workspace);
 			CheckCustomizationDiscoveryDialog(application, workspace);
 			CheckPromptReferences(window);
-			await CheckCommandsAsync(window, workspace);
+			await CheckCommandsAsync(window, workspace, provider);
 			CheckAttachmentDialogImagePreview(application, window, workspace);
 			CheckFileDrop(window, workspace);
 			CheckChangeActions(application, window);
@@ -1738,14 +1738,14 @@ internal static class UiChecks
 	/// The list has to stay out of the layout, so what is checked is
 	/// that it lives in a popup and opens and closes on its own.
 	/// </summary>
-	private static async Task CheckCommandsAsync(MainWindow window, TestWorkspace workspace)
+	private static async Task CheckCommandsAsync(MainWindow window, TestWorkspace workspace, LocalProvider provider)
 	{
 		var popup = Control<Popup>(window, "commandPopup");
 		var list = Control<ListBox>(window, "commandList");
 		var input = Control<RichTextBox>(window, "richTextBoxInput");
 		var width = window.ActualWidth;
 
-		await CheckPromptPasteAsync(window);
+		await CheckPromptPasteAsync(window, provider);
 
 		Check.True(!popup.IsOpen, "The command list stays shut until a command is typed.");
 		SetInput(window, "just a message");
@@ -1844,10 +1844,10 @@ internal static class UiChecks
 	/// <summary>CLIPBRD_E_CANT_OPEN: some other program has the clipboard open.</summary>
 	private const int ClipboardHeldElsewhere = unchecked((int)0x800401D0);
 
-	private static async Task CheckPromptPasteAsync(MainWindow window)
+	private static async Task CheckPromptPasteAsync(MainWindow window, LocalProvider provider)
 	{
 		CheckPlainTextPaste(window);
-		await CheckImagePasteAsync(window);
+		await CheckImagePasteAsync(window, provider);
 		Console.WriteLine("PASS plain-text paste and resizable clipboard image attachment preview");
 	}
 
@@ -1912,7 +1912,7 @@ internal static class UiChecks
 		}
 	}
 
-	private static async Task CheckImagePasteAsync(MainWindow window)
+	private static async Task CheckImagePasteAsync(MainWindow window, LocalProvider provider)
 	{
 		var input = Control<RichTextBox>(window, "richTextBoxInput");
 		var previousInput = Input(window);
@@ -1954,6 +1954,24 @@ internal static class UiChecks
 				&& previews.Children.OfType<Image>().Single().Source is not null,
 				"Show a thumbnail for the pasted image in the prompt pane.");
 			Check.Equal(string.Empty, Input(window), "Do not insert binary clipboard content as prompt text.");
+
+			var reply = new LocalProvider.Reply("Pasted image sent.");
+			provider.Replies.Enqueue(reply);
+			SetInput(window, "Describe the pasted image.");
+			var send = InvokeTask(window, "SendCurrentInputAsync");
+			Check.True(attachments.Contains(pastedPath, StringComparer.OrdinalIgnoreCase)
+				&& File.Exists(pastedPath),
+				"Keep the temporary PNG attached and on disk while the prompt is being sent.");
+			await reply.Started.Task.WaitAsync(TimeSpan.FromSeconds(15));
+			var sentRequest = provider.Requests.Last();
+			var requestText = sentRequest.GetRawText();
+			Check.True(requestText.Contains("image_url", StringComparison.Ordinal)
+				&& requestText.Contains(Convert.ToBase64String(File.ReadAllBytes(pastedPath)), StringComparison.Ordinal),
+				"Include the clipboard PNG bytes as image content in the provider request.");
+			await send.WaitAsync(TimeSpan.FromSeconds(15));
+			Check.True(!attachments.Contains(pastedPath, StringComparer.OrdinalIgnoreCase)
+				&& !File.Exists(pastedPath),
+				"Remove the consumed pasted image only after sending completes.");
 
 			await window.Dispatcher.InvokeAsync(window.UpdateLayout, DispatcherPriority.ApplicationIdle);
 			var preview = previews.Children.OfType<Image>().Single();
