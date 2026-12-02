@@ -1603,6 +1603,36 @@ internal static class CoreChecks
 		workspace.Write("history\\null.json", """{"sessionId":"null","options":{},"description":null}""");
 		Check.Equal(1, workspace.Store.List(out errors).Count, "Reject invalid null fields before opening a dialog");
 		Check.Equal(2, errors.Count, "Report invalid metadata shapes");
+
+		// A coordinated run saved before StartedAt existed carries its
+		// default value. That is a legacy record, not a corrupt one: the
+		// dialog must still open, and the first connect backfills the time.
+		var preStartJson = System.Text.RegularExpressions.Regex.Replace(
+			File.ReadAllText(Path.Combine(workspace.HistoryDirectory, "saved-123.json")),
+			"\"startedAt\"\\s*:\\s*\"[^\"]*\",\\s*", "");
+		preStartJson = System.Text.RegularExpressions.Regex.Replace(
+			preStartJson, "(\"sessionId\"\\s*:\\s*)\"saved-123\"", "$1\"legacy-run\"");
+		Check.True(!preStartJson.Contains("\"startedAt\"", StringComparison.Ordinal),
+			"Strip the start time to recreate a pre-StartedAt record.");
+		workspace.Write("history\\legacy-run.json", preStartJson);
+		Check.True(workspace.Store.Load("legacy-run").CoordinatedRun is { } legacyRun
+			&& legacyRun.StartedAt == default
+			&& legacyRun.Elapsed(DateTimeOffset.UtcNow) >= TimeSpan.Zero,
+			"Open a coordinated run saved before its start time existed.");
+		Check.Equal(2, workspace.Store.List(out errors).Count,
+			"Legacy coordinated-run records stay listed without errors.");
+		Check.Equal(2, errors.Count, "A missing start time is not a read error.");
+		var badRunJson = System.Text.RegularExpressions.Regex.Replace(preStartJson,
+			"(\"sessionId\"\\s*:\\s*)\"legacy-run\"", "$1\"bad-run\"");
+		badRunJson = System.Text.RegularExpressions.Regex.Replace(badRunJson,
+			"(\"status\"\\s*:\\s*)\"suspended\"", "$1\"teleported\"");
+		workspace.Write("history\\bad-run.json", badRunJson);
+		Check.Equal(2, workspace.Store.List(out errors).Count,
+			"A corrupt coordinated run must not hide healthy sessions.");
+		Check.Equal(3, errors.Count, "Report invalid coordinated-run metadata as a read error.");
+		Check.True(errors.Any(error => error.Contains("bad-run.json", StringComparison.Ordinal)),
+			"Name the session file that could not be read.");
+
 		Check.Throws<ArgumentException>(() => workspace.Store.ReadTranscript("..\\escape"));
 		Check.Throws<IOException>(() => workspace.Store.Create(record.SessionId, options, "replacement"));
 

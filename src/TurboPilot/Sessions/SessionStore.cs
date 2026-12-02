@@ -202,9 +202,11 @@ public sealed class SessionStore
 			?? throw new InvalidDataException($"Session '{sessionId}' has no metadata.");
 		if (record.SessionId != sessionId || record.Options is null || record.Prompts is null)
 			throw new InvalidDataException($"Session '{sessionId}' has invalid metadata.");
+		// A run saved before StartedAt existed carries its default value.
+		// That is a legacy record, not a corrupt one; the first connect
+		// backfills it from the session's creation time.
 		if (record.CoordinatedRun is { } run
-			&& (run.StartedAt == default
-				|| !CoordinatedRunStatuses.IsValid(run.Status)
+			&& (!CoordinatedRunStatuses.IsValid(run.Status)
 				|| string.IsNullOrWhiteSpace(run.ManifestPath)
 				|| string.IsNullOrWhiteSpace(run.StatePath)
 				|| string.IsNullOrWhiteSpace(run.RoadmapId)
@@ -231,7 +233,8 @@ public sealed class SessionStore
 			{
 				records.Add(Load(Path.GetFileNameWithoutExtension(file)));
 			}
-			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+				or JsonException or ArgumentException or InvalidDataException)
 			{
 				errors.Add($"Cannot read '{Path.GetFileName(file)}': {ex.Message}");
 			}
