@@ -26,6 +26,7 @@ Your replies are rendered as Markdown in a desktop window. These rules are not o
 - Link referenced local files as `[file name](kp-path:encoded-absolute-path)`, URL-encoding the absolute Windows path; for example `[README.md](kp-path:C%3A%5Cproject%5CREADME.md)`.
 - Link web references descriptively, as `[the SDK reference](https://example.com/docs)`.
 - Use only paths and URLs you have actually seen. Never invent a link, an image, or a file name.
+- Always use 'Dark Mode' when generating HTML files. No white backgrounds.
 
 ## Questions
 
