@@ -102,6 +102,12 @@ dotnet run --project .\src\TurboPilot
 
 Use **Help > Show Help** for the complete guide to permissions, attachments, customizations, commands, session history, output paging, transcript export, and troubleshooting. Help opens in its own window, so it can stay visible while you work.
 
+## Security
+
+The `scripts\create_local_tp_user_account.ps1` script creates a local, non-admin `TurboPilot` account and requires a password change on first sign-in. Run TurboPilot from that account to limit its access to files and credentials not shared with it; use Fast User Switching to keep your regular account signed in. The script also enables the Windows Fast User Switching entry point.
+
+The `scripts\add_windows_defender_deny_list.ps1` script adds outbound blocks for a static list of known hosts. Run both scripts from an elevated PowerShell session and review them first. Account separation and a host deny list are basic preventive measures, not comprehensive containment. Prefer running TurboPilot in a properly configured OS sandbox or isolated VM when possible.
+
 ## A session workspace, not a chat box
 
 TurboPilot is built around the full coding loop:
