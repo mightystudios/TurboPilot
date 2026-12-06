@@ -133,6 +133,7 @@ internal sealed class LocalProvider : IAsyncDisposable
 				reply = new Reply(streamed ? "The session ran and ended without a scripted summary." : "");
 			}
 			reply.Started.TrySetResult();
+			Console.WriteLine($"DIAG provider handled reply '{(reply.Text.Length > 30 ? reply.Text[..30] : reply.Text)}' hold={reply.Hold}");
 			var id = "fixture-" + Guid.NewGuid().ToString("N");
 			// Some runtime requests, such as hand-off summaries, ask for one complete JSON response.
 			if (!request.TryGetProperty("stream", out var stream) || stream.ValueKind != JsonValueKind.True)
@@ -177,11 +178,13 @@ internal sealed class LocalProvider : IAsyncDisposable
 				await Chunk(new { role = "assistant", content = reply.Text[..split] });
 				if (reply.Hold)
 				{
+					Console.WriteLine($"DIAG provider holding reply '{(reply.Text.Length > 30 ? reply.Text[..30] : reply.Text)}'");
 					while (!reply.Release.Task.IsCompleted)
 					{
 						await Task.Delay(100, _stopping.Token);
 						await WriteAsync(context.Response, ": heartbeat\n\n");
 					}
+					Console.WriteLine($"DIAG provider released reply '{(reply.Text.Length > 30 ? reply.Text[..30] : reply.Text)}'");
 				}
 				await Task.Delay(30, _stopping.Token);
 				await Chunk(new { content = reply.Text[split..] });

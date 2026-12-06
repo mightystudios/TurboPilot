@@ -581,6 +581,7 @@ public partial class MainWindow : TurbolandWindow
 				&& !_inFlightAttachments.Contains(path))
 			.ToArray())
 		{
+			Console.WriteLine($"DIAG prune delete {path}\n{Environment.StackTrace}");
 			_temporaryAttachments.Remove(path);
 			ClipboardImageAttachment.TryDelete(path);
 		}
@@ -2908,18 +2909,26 @@ public partial class MainWindow : TurbolandWindow
 			.Where(path => _temporaryAttachments.Contains(path))
 			.ToArray();
 		_inFlightAttachments.UnionWith(temporaryAttachments);
+		Console.WriteLine($"DIAG send start temp=[{string.Join(",", temporaryAttachments)}] pending=[{string.Join(",", _attachments)}]");
 		richTextBoxInput.Document.Blocks.Clear();
-		_attachments.RemoveAll(path => directAttachments.Contains(path, StringComparer.OrdinalIgnoreCase));
+		// A pasted image stays pending until the send has read it. Dropping
+		// it here would let the preview prune reach the file while the
+		// provider still needs it, so only the other pending attachments
+		// leave the prompt box now.
+		_attachments.RemoveAll(path => directAttachments.Contains(path, StringComparer.OrdinalIgnoreCase)
+			&& !_temporaryAttachments.Contains(path));
 		UpdateAttachmentButton();
 		BeginSendingInput();
 		Sounds.PlayPromptSent();
 		var answeringCoordinatedQuestion = _coordinatedRun is not null
 			&& chat.HasPendingQuestion;
+		var sendCompleted = false;
 		try
 		{
 			await chat.SendAsync(text, attachments);
 			if (answeringCoordinatedQuestion)
 				_coordinatedRun?.ClearPendingQuestion();
+			sendCompleted = true;
 		}
 		catch (OperationCanceledException)
 		{
@@ -2928,10 +2937,15 @@ public partial class MainWindow : TurbolandWindow
 		{
 			ForActiveChat(chat, () =>
 			{
-				if (string.IsNullOrWhiteSpace(GetInputText()) && _attachments.Count == 0)
+				// The pasted images never left the list, so nothing new in
+				// the box besides them means the failed send can be retried
+				// with the attachments it started with.
+				if (string.IsNullOrWhiteSpace(GetInputText())
+					&& _attachments.All(path => temporaryAttachments.Contains(path)))
 				{
 					SetInputText(text);
-					_attachments.AddRange(directAttachments);
+					_attachments.AddRange(directAttachments
+						.Where(path => !_temporaryAttachments.Contains(path)));
 					UpdateAttachmentButton();
 				}
 				chat.AddNotice("[error] Send failed: " + ex.Message);
@@ -2940,8 +2954,20 @@ public partial class MainWindow : TurbolandWindow
 		finally
 		{
 			foreach (var path in temporaryAttachments)
+			{
 				_inFlightAttachments.Remove(path);
-			PruneImagePreviews();
+				// The consumed image leaves the prompt only once the send
+				// has finished with it; a failed or interrupted send keeps
+				// it pending so the retry carries the same picture.
+				if (sendCompleted)
+				{
+					Console.WriteLine($"DIAG finally delete {path}");
+					_attachments.RemoveAll(attached =>
+						string.Equals(attached, path, StringComparison.OrdinalIgnoreCase));
+					_temporaryAttachments.Remove(path);
+					ClipboardImageAttachment.TryDelete(path);
+				}
+			}
 			EndSendingInput();
 		}
 	}
