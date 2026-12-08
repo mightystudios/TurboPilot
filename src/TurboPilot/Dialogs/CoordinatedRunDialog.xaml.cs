@@ -91,9 +91,15 @@ public partial class CoordinatedRunDialog : TurbolandFloatingDialog
 			textStatus.ClearValue(ForegroundProperty);
 			buttonStart.IsEnabled = true;
 		}
+		// InvalidDataException is the loader's validation failure type and is
+		// not an IOException; NotSupportedException covers paths with
+		// characters GetFullPath rejects. Both must land in the status text,
+		// not escape the text-changed handler.
 		catch (Exception ex) when (ex is IOException
 			or UnauthorizedAccessException
-			or ArgumentException)
+			or ArgumentException
+			or NotSupportedException
+			or InvalidDataException)
 		{
 			textStatus.Text = ex.Message;
 			textStatus.Foreground = ErrorBrush;

@@ -739,6 +739,7 @@ internal static class UiChecks
 			await CheckRenderedUserPromptStyleAsync(window, webView);
 			await CheckRenderedResizeUnderStreamingAsync(window, webView);
 			CheckThemedMessageDialogs(application, window, workspace);
+			CheckCoordinatedRunDialogManifestFeedback(workspace);
 
 			var starting = InvokeTask(window, "StartChatAsync", options, null);
 			Check.True(Status(window).StartsWith("Starting.."), "Show Starting while connecting.");
@@ -2620,6 +2621,59 @@ internal static class UiChecks
 
 		static string ContextSize(ComboBox combo) =>
 			(combo.SelectedItem as string)?.Split(" - ").Last() ?? "";
+	}
+
+	private static void CheckCoordinatedRunDialogManifestFeedback(TestWorkspace workspace)
+	{
+		var dialog = new CoordinatedRunDialog(workspace.Workspace,
+			new ChatSessionOptions { WorkspaceFolder = workspace.Workspace, Model = "test-model" });
+		try
+		{
+			var status = Control<TextBlock>(dialog, "textStatus");
+			var start = Control<Button>(dialog, "buttonStart");
+			var manifest = Control<TextBox>(dialog, "textManifest");
+			var suite = Path.Combine(workspace.Workspace, "coordinated-dialog");
+			Directory.CreateDirectory(suite);
+			File.WriteAllText(Path.Combine(suite, "master.md"), "# Master\n");
+			File.WriteAllText(Path.Combine(suite, "phase-01-first.md"), "# Phase 01\n");
+			string BuildManifest(string schemaVersion, string workspaceValue) =>
+				"""
+				{"schemaVersion":"VER","roadmapId":"dialog-check","masterDocument":"master.md",
+				"workspace":WS,"phases":[{"phaseId":"01","phaseNumber":1,"title":"First",
+				"goal":"Goal","predecessors":[],"successor":null,"document":"phase-01-first.md"}]}
+				"""
+				.Replace("VER", schemaVersion)
+				.Replace("WS", JsonSerializer.Serialize(workspaceValue));
+
+			// Loader validation failures are InvalidDataException, which is not
+			// an IOException; the dialog must show them and stay alive.
+			var badVersion = Path.Combine(suite, "bad-version.json");
+			File.WriteAllText(badVersion, BuildManifest("9.9", workspace.Workspace));
+			manifest.Text = badVersion;
+			Check.True(!start.IsEnabled
+					&& status.Text.Contains("Unsupported phase manifest version", StringComparison.Ordinal),
+				$"An unsupported manifest version reports in the status text instead of throwing. "
+				+ $"[status='{status.Text}' enabled={start.IsEnabled}]");
+
+			var mismatched = Path.Combine(suite, "mismatched.json");
+			File.WriteAllText(mismatched, BuildManifest("1.0", workspace.Root));
+			manifest.Text = mismatched;
+			Check.True(!start.IsEnabled
+					&& status.Text.Contains("not the active workspace", StringComparison.Ordinal),
+				"A manifest for another workspace reports in the status text instead of throwing.");
+
+			var good = Path.Combine(suite, "phase-manifest.json");
+			File.WriteAllText(good, BuildManifest("1.0", workspace.Workspace));
+			manifest.Text = good;
+			Check.True(start.IsEnabled
+					&& status.Text.Contains("ready", StringComparison.OrdinalIgnoreCase),
+				"A valid manifest enables Start.");
+			Console.WriteLine("PASS coordinated-run dialog reports manifest failures in status without throwing");
+		}
+		finally
+		{
+			dialog.Close();
+		}
 	}
 
 	private static void CheckFusionTierControls(TestWorkspace workspace)

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
@@ -32,6 +33,7 @@ internal static class CoreChecks
 		CheckCustomizationDiscovery();
 		CheckApplicationInstructions();
 		CheckExternalTools();
+		await CheckLocalEndpointAdmissionAsync();
 		CheckExternalLinks();
 		CheckClipboardImageAttachment();
 		CheckDroppedFileAttachments();
@@ -396,6 +398,74 @@ internal static class CoreChecks
 			Environment.SetEnvironmentVariable(
 				CustomizationService.ExecutableEnvironmentVariable, originalExecutable);
 		}
+	}
+
+	private static async Task CheckLocalEndpointAdmissionAsync()
+	{
+		var neverResolve = (string _) =>
+			Task.FromException<IPAddress[]>(new InvalidOperationException("literal IPs must not hit DNS"));
+		static Func<string, Task<IPAddress[]>> Resolves(params string[] addresses) =>
+			_ => Task.FromResult(addresses.Select(IPAddress.Parse).ToArray());
+
+		(string? Endpoint, Func<string, Task<IPAddress[]>> Resolver, bool Accepted,
+			LocalEndpointAdmission.Rejection Rejection, int Port, bool Tls, string[] GrantAddresses)[] cases =
+		[
+			("http://127.0.0.1:8080/v1", neverResolve, true, default, 8080, false, ["127.0.0.1"]),
+			("http://10.1.2.3", neverResolve, true, default, 80, false, ["10.1.2.3"]),
+			("https://172.20.30.40:8443", neverResolve, true, default, 8443, true, ["172.20.30.40"]),
+			("http://192.168.0.10:5000", neverResolve, true, default, 5000, false, ["192.168.0.10"]),
+			("http://[fd00::12]:9000", neverResolve, true, default, 9000, false, ["fd00::12"]),
+			("http://[::1]:11434", neverResolve, true, default, 11434, false, ["::1"]),
+			("http://[::ffff:10.0.0.7]", neverResolve, true, default, 80, false, ["10.0.0.7"]),
+			("http://localhost:11434", Resolves("::1", "127.0.0.1"), true, default, 11434, false, ["::1", "127.0.0.1"]),
+			("https://cluster.internal.", Resolves("172.20.30.40"), true, default, 443, true, ["172.20.30.40"]),
+			("HTTPS://GPU-01.CORP:8443/v1", Resolves("10.0.0.5"), true, default, 8443, true, ["10.0.0.5"]),
+			("http://169.254.169.254", neverResolve, false, LocalEndpointAdmission.Rejection.LinkLocal, 0, false, []),
+			("http://[fe80::1]", neverResolve, false, LocalEndpointAdmission.Rejection.LinkLocal, 0, false, []),
+			("http://8.8.8.8", neverResolve, false, LocalEndpointAdmission.Rejection.PublicAddress, 0, false, []),
+			("https://api.openai.com", Resolves("104.18.0.1"), false, LocalEndpointAdmission.Rejection.PublicAddress, 0, false, []),
+			("http://gpu.example", Resolves("10.0.0.5", "93.184.216.34"), false, LocalEndpointAdmission.Rejection.PublicAddress, 0, false, []),
+			("http://odd.example", Resolves("10.0.0.5", "169.254.1.1"), false, LocalEndpointAdmission.Rejection.LinkLocal, 0, false, []),
+			("http://0.0.0.0:1234", neverResolve, false, LocalEndpointAdmission.Rejection.Unspecified, 0, false, []),
+			("http://[::]", neverResolve, false, LocalEndpointAdmission.Rejection.Unspecified, 0, false, []),
+			("http://224.0.0.5", neverResolve, false, LocalEndpointAdmission.Rejection.Multicast, 0, false, []),
+			("http://[ff02::1]", neverResolve, false, LocalEndpointAdmission.Rejection.Multicast, 0, false, []),
+			("http://255.255.255.255", neverResolve, false, LocalEndpointAdmission.Rejection.Multicast, 0, false, []),
+			("", neverResolve, false, LocalEndpointAdmission.Rejection.Empty, 0, false, []),
+			("   ", neverResolve, false, LocalEndpointAdmission.Rejection.Empty, 0, false, []),
+			(null, neverResolve, false, LocalEndpointAdmission.Rejection.Empty, 0, false, []),
+			("not a uri", neverResolve, false, LocalEndpointAdmission.Rejection.Malformed, 0, false, []),
+			("gpu-box:11434", neverResolve, false, LocalEndpointAdmission.Rejection.UnsupportedScheme, 0, false, []),
+			("ftp://10.0.0.1", neverResolve, false, LocalEndpointAdmission.Rejection.UnsupportedScheme, 0, false, []),
+			("ollama://127.0.0.1", neverResolve, false, LocalEndpointAdmission.Rejection.UnsupportedScheme, 0, false, []),
+			("http://gone.example", Resolves(), false, LocalEndpointAdmission.Rejection.NoAddresses, 0, false, []),
+		];
+
+		foreach (var (endpoint, resolver, accepted, rejection, port, tls, grantAddresses) in cases)
+		{
+			var decision = await LocalEndpointAdmission.EvaluateAsync(endpoint, resolver);
+			Check.Equal(accepted, decision.Accepted,
+				$"admission of '{endpoint}': expected {(accepted ? "accept" : "reject")}, got '{decision.Message}'");
+			if (!accepted)
+			{
+				Check.Equal(rejection, decision.Rejection, $"rejection reason for '{endpoint}'");
+				Check.True(decision.Message.Length > 0, $"rejection of '{endpoint}' must carry a message");
+				continue;
+			}
+			Check.Equal(port, decision.Port, $"port for '{endpoint}'");
+			Check.Equal(tls, decision.Tls, $"tls for '{endpoint}'");
+			Check.Equal(grantAddresses.Length, decision.Grants.Count, $"grant count for '{endpoint}'");
+			foreach (var expected in grantAddresses)
+				Check.True(
+					decision.Grants.Any(g => g.Address.Equals(IPAddress.Parse(expected)) && g.Port == port),
+					$"'{endpoint}' should grant {expected}:{port}");
+		}
+
+		// A resolver that throws a socket error is a rejection, not a crash.
+		var broken = await LocalEndpointAdmission.EvaluateAsync("http://down.example",
+			_ => Task.FromException<IPAddress[]>(new System.Net.Sockets.SocketException(11001)));
+		Check.Equal(false, broken.Accepted, "failed DNS lookup must reject");
+		Check.Equal(LocalEndpointAdmission.Rejection.NoAddresses, broken.Rejection, "failed DNS lookup reason");
 	}
 
 	private static void CheckExternalLinks()
