@@ -32,7 +32,8 @@ public static class SessionChanges
 			|| (next.UseByok && (current.ByokEndpoint != next.ByokEndpoint || current.ByokApiKey != next.ByokApiKey))
 			|| current.ApplyInstructions != next.ApplyInstructions || current.PreloadSkills != next.PreloadSkills
 			|| (current.Mode != next.Mode && !(IsBuiltInMode(current.Mode) && IsBuiltInMode(next.Mode)))
-			|| (current.UseByok && current.ContextWindowTokens != next.ContextWindowTokens))
+			|| (current.UseByok && current.ContextWindowTokens != next.ContextWindowTokens)
+			|| (current.UseByok && current.SupportsVision != next.SupportsVision))
 			return SessionChange.Restart;
 		return current.Model != next.Model || current.FusionTier != next.FusionTier
 			|| (!next.UseByok && current.ContextTier != next.ContextTier)

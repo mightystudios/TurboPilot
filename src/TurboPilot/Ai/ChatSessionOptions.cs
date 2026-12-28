@@ -12,6 +12,7 @@ public sealed record ChatSessionOptions
 	public string? ReasoningEffort { get; init; }
 	public string Mode { get; init; } = "Standard";
 	public int ContextWindowTokens { get; init; }
+	public bool SupportsVision { get; init; }
 	public bool UseByok { get; init; }
 	public string ByokEndpoint { get; init; } = "";
 	public bool ApplyInstructions { get; init; } = true;

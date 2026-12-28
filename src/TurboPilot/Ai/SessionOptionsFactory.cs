@@ -37,6 +37,7 @@ internal static class SessionOptionsFactory
 			UseByok = useByok,
 			ByokEndpoint = useByok ? byokEndpoint.Trim() : "",
 			ByokApiKey = useByok ? byokApiKey.Trim() : "",
+			SupportsVision = model?.SupportsVision ?? false,
 			ApplyInstructions = applyInstructions,
 			PreloadSkills = preloadSkills,
 			LinkFiles = linkFiles,

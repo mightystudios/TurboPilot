@@ -129,6 +129,19 @@ internal static class SessionConfiguration
 						: (config as SessionConfig)?.SessionId ?? Guid.NewGuid().ToString("N"),
 				},
 			};
+
+			// OpenAI-compatible servers advertise image input; the runtime
+			// otherwise assumes custom-provider models are text-only and
+			// drops screenshot attachments.
+			if (options.SupportsVision)
+			{
+#pragma warning disable GHCP001
+				config.ModelCapabilities = new GitHub.Copilot.Rpc.ModelCapabilitiesOverride
+				{
+					Supports = new GitHub.Copilot.Rpc.ModelCapabilitiesOverrideSupports { Vision = true },
+				};
+#pragma warning restore GHCP001
+			}
 		}
 	}
 

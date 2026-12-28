@@ -37,6 +37,8 @@ public sealed class AvailableModel
 
 	public bool SupportsReasoningEffort { get; init; }
 
+	public bool SupportsVision { get; init; }
+
 	public IReadOnlyList<string> ReasoningEfforts { get; init; } = Array.Empty<string>();
 
 	public string? DefaultReasoningEffort { get; init; }
@@ -138,6 +140,7 @@ public static class ModelService
 					ContextWindowTokens = contextTiers.Max(tier => tier.ContextWindowTokens),
 					ContextTiers = contextTiers,
 					SupportsReasoningEffort = m.Capabilities?.Supports?.ReasoningEffort == true,
+					SupportsVision = m.Capabilities?.Supports?.Vision == true,
 					ReasoningEfforts = m.SupportedReasoningEfforts is { Count: > 0 } efforts
 						? efforts.ToList()
 						: Array.Empty<string>(),
@@ -251,6 +254,7 @@ public static class ModelService
 					ContextWindowTokens = ctx,
 					ContextTiers = BuildContextTiers(ctx),
 					EstimatedCostUsd = estimatedCostUsd,
+					SupportsVision = ReadSupportsVision(item),
 				});
 			}
 		}
@@ -259,6 +263,40 @@ public static class ModelService
 			// Unparseable body: return whatever was collected so far.
 		}
 		return result;
+	}
+
+	/// <summary>
+	/// Detects image input support from the fields local servers advertise:
+	/// OpenAI-style architecture.input_modalities containing "image" and
+	/// Ollama-style capabilities containing "vision" or "multimodal".
+	/// </summary>
+	private static bool ReadSupportsVision(JsonElement item)
+	{
+		if (item.TryGetProperty("architecture", out var arch)
+			&& arch.ValueKind == JsonValueKind.Object
+			&& arch.TryGetProperty("input_modalities", out var modalities)
+			&& modalities.ValueKind == JsonValueKind.Array)
+		{
+			foreach (var modality in modalities.EnumerateArray())
+			{
+				if (string.Equals(modality.GetString(), "image", StringComparison.OrdinalIgnoreCase))
+					return true;
+			}
+		}
+
+		if (item.TryGetProperty("capabilities", out var capabilities)
+			&& capabilities.ValueKind == JsonValueKind.Array)
+		{
+			foreach (var capability in capabilities.EnumerateArray())
+			{
+				var value = capability.GetString();
+				if (string.Equals(value, "vision", StringComparison.OrdinalIgnoreCase)
+					|| string.Equals(value, "multimodal", StringComparison.OrdinalIgnoreCase))
+					return true;
+			}
+		}
+
+		return false;
 	}
 
 	internal static IReadOnlyList<AvailableContextTier> ContextTiersFor(ModelInfo model)
