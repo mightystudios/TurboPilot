@@ -252,6 +252,7 @@ def attach_orchestration(
             run_directory=run_directory,
             mode=selected_mode,
             phase_id=phase_id,
+            run_id=selected_run_id,
         )
         state["processId"] = process_id
         launch = _create_orchestrator_launch(
@@ -346,6 +347,208 @@ def rebind_attached_orchestration(
             else:
                 _archive_coordinated_decision(state, pending_decision)
                 decision_path.unlink()
+        atomic_write_json(state_file, state)
+        return _state_response(state_file, state)
+
+
+def list_orchestration_runs(
+    manifest_path: str | Path,
+    *,
+    process_checker: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
+    """Enumerate run artifacts recorded against one phase manifest."""
+    manifest_file = Path(manifest_path).resolve()
+    manifest = _load_object(manifest_file, "phase manifest")
+    _validate_manifest(manifest)
+    roadmap_id = _required_string(manifest, "roadmapId", "phase manifest")
+    checker = process_checker or _process_is_alive
+    phase_ids = [
+        _required_string(phase, "phaseId", "phase manifest")
+        for phase in _ordered_phases(manifest)
+    ]
+    root = manifest_file.parent / ".mighty-ai-runs"
+    prefix = _safe_name(roadmap_id)
+    runs: list[dict[str, Any]] = []
+    if root.is_dir():
+        for directory in sorted(root.iterdir()):
+            if not directory.is_dir():
+                continue
+            if directory.name != prefix and not directory.name.startswith(
+                prefix + "-"
+            ):
+                continue
+            state_path = directory / "orchestration-state.json"
+            if not state_path.is_file():
+                continue
+            try:
+                state = _load_state(state_path)
+            except RunnerError:
+                continue
+            if state["roadmapId"] != roadmap_id:
+                continue
+            if Path(state["manifestPath"]).resolve() != manifest_file:
+                continue
+            process_id = _positive_int_or_none(state.get("processId"))
+            process_alive = process_id is not None and checker(process_id)
+            cancel_requested = bool(state.get("cancelRequested", False))
+            completed = [
+                phase_id
+                for phase_id in phase_ids
+                if phase_id in state["completedPhases"]
+            ]
+            runs.append(
+                {
+                    "statePath": str(state_path),
+                    "runDirectory": str(directory),
+                    "runId": state.get("runId")
+                    or _run_id_from_directory(directory.name, prefix),
+                    "roadmapId": roadmap_id,
+                    "activePhaseId": state["activePhaseId"],
+                    "activeRole": _active_role(state),
+                    "phaseState": state["phaseState"],
+                    "processId": process_id,
+                    "processAlive": process_alive,
+                    "cancelRequested": cancel_requested,
+                    "completedPhases": list(state["completedPhases"]),
+                    "lastPassingPhaseId": completed[-1] if completed else None,
+                    "phaseCount": len(phase_ids),
+                    "progress": dict(state["progress"]),
+                    "updatedAt": state["updatedAt"],
+                    "resumable": not process_alive
+                    and not cancel_requested
+                    and state["phaseState"] not in {"closed", "canceled"},
+                }
+            )
+    runs.sort(key=lambda run: run["updatedAt"], reverse=True)
+    return {
+        "manifestPath": str(manifest_file),
+        "roadmapId": roadmap_id,
+        "runs": runs,
+    }
+
+
+def resume_attached_orchestration(
+    state_path: str | Path,
+    process_id: int,
+    *,
+    process_checker: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
+    """Reopen an interrupted coordinated run at the orchestrator decision
+    point that follows its last passing phase."""
+    if _positive_int_or_none(process_id) is None:
+        raise RunnerError("process id must be positive")
+    state_file = Path(state_path).resolve()
+    checker = process_checker or _process_is_alive
+    with _exclusive_lock(state_file.parent):
+        state = _load_state(state_file)
+        if state["phaseState"] in {"closed", "canceled"} or state[
+            "cancelRequested"
+        ]:
+            raise RunnerError("a finished coordinated run cannot be resumed")
+        previous_process_id = _positive_int_or_none(state.get("processId"))
+        if previous_process_id is not None and checker(previous_process_id):
+            raise RunnerError(
+                "the coordinated run is attached to a live TurboPilot process"
+            )
+
+        manifest_path = Path(state["manifestPath"]).resolve()
+        manifest = _load_object(manifest_path, "phase manifest")
+        _validate_manifest(manifest)
+        if manifest["roadmapId"] != state["roadmapId"]:
+            raise RunnerError(
+                "phase manifest no longer matches orchestration state"
+            )
+        phase_ids = [
+            _required_string(phase, "phaseId", "phase manifest")
+            for phase in _ordered_phases(manifest)
+        ]
+        if state["activePhaseId"] not in phase_ids:
+            raise RunnerError("active phase is absent from the manifest")
+        if state.get("runId") is None:
+            derived_run_id = _run_id_from_directory(
+                Path(state["runDirectory"]).name,
+                _safe_name(state["roadmapId"]),
+            )
+            if derived_run_id is not None:
+                state["runId"] = derived_run_id
+
+        pending = state["pendingReplacement"]
+        if pending is not None:
+            # The owning process died mid-replacement. Promoting it keeps the
+            # phase-completion bookkeeping the replacement carried, so the
+            # decision point reflects the last durable progress.
+            _promote_pending(state, pending)
+        # A decision recorded by the dead orchestrator context targets a
+        # launch that no longer exists; journal it and let the fresh
+        # orchestrator record its own.
+        decision_path = _coordinated_decision_path(state)
+        stale_decision = _load_optional_object(
+            decision_path,
+            "orchestrator decision",
+        )
+        if stale_decision is not None:
+            _archive_coordinated_decision(state, stale_decision)
+            decision_path.unlink()
+
+        completed = [
+            phase_id
+            for phase_id in phase_ids
+            if phase_id in state["completedPhases"]
+        ]
+        if len(completed) == len(phase_ids):
+            state["phaseState"] = "closed"
+            state["cancelRequested"] = False
+            state["updatedAt"] = _utc_now()
+            state["progress"] = _progress(
+                None,
+                "Roadmap complete; the resumed run is closed.",
+            )
+            atomic_write_json(state_file, state)
+            return _state_response(state_file, state, reused=True)
+
+        interrupted_phase_id = state["activePhaseId"]
+        review = state["phaseState"] == "completed" and _active_result_is_valid(
+            state
+        )
+        if review:
+            target_phase_id = interrupted_phase_id
+            phase_state = "completed"
+        else:
+            last_passing = completed[-1] if completed else None
+            target_phase_id = (
+                phase_ids[phase_ids.index(last_passing) + 1]
+                if last_passing is not None
+                else phase_ids[0]
+            )
+            phase_state = "starting"
+
+        launch = _create_orchestrator_launch(
+            manifest=manifest,
+            manifest_path=manifest_path,
+            state_path=state_file,
+            state=state,
+            phase_id=target_phase_id,
+            review=review,
+        )
+        _append_orchestrator_resume_instructions(
+            launch,
+            state,
+            interrupted_phase_id,
+            target_phase_id,
+            completed,
+            review,
+        )
+        state["processId"] = process_id
+        _activate_launch(state, launch, phase_state)
+        state["cancelRequested"] = False
+        control_path = Path(state["controlPath"])
+        if control_path.exists():
+            control_path.unlink()
+        state["progress"] = _progress(
+            None,
+            f"Resumed after interruption; orchestrator reopened at Phase "
+            f"{target_phase_id} {'review' if review else 'dispatch'}.",
+        )
         atomic_write_json(state_file, state)
         return _state_response(state_file, state)
 
@@ -1275,6 +1478,7 @@ def _new_state(
     run_directory: Path,
     mode: str,
     phase_id: str,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     now = _utc_now()
     return {
@@ -1285,6 +1489,7 @@ def _new_state(
         "runDirectory": str(run_directory),
         "controlPath": str(run_directory / "session-control.json"),
         "mode": mode,
+        "runId": run_id,
         "processId": None,
         "activePhaseId": phase_id,
         "activeLaunchId": "",
@@ -1624,6 +1829,44 @@ def _append_resume_instructions(
     atomic_write_json(request_path, request)
 
 
+def _append_orchestrator_resume_instructions(
+    launch: Mapping[str, str],
+    state: Mapping[str, Any],
+    interrupted_phase_id: str,
+    target_phase_id: str,
+    completed_phase_ids: Sequence[str],
+    review: bool,
+) -> None:
+    request_path = Path(launch["requestPath"])
+    request = _load_object(request_path, "resumed orchestrator request")
+    progress = state.get("progress")
+    progress_message = (
+        progress.get("message")
+        if isinstance(progress, dict) and isinstance(progress.get("message"), str)
+        else "No milestone was recorded."
+    )
+    completed_text = ", ".join(completed_phase_ids) if completed_phase_ids else "none"
+    request["initialPrompt"] = (
+        f"{request['initialPrompt']}\n\nThis coordinated run was resumed after an "
+        f"unexpected interruption. The run stopped while Phase "
+        f"{interrupted_phase_id} was active; its last durable progress message "
+        f"was: {progress_message} Phases completed and passing so far: "
+        f"{completed_text}. "
+        + (
+            f"Phase {target_phase_id} already has a submitted result awaiting "
+            "review; verify it against the current workspace before recording "
+            "a decision."
+            if review
+            else f"Phase {target_phase_id} may hold partial uncommitted work "
+            "in the workspace. Inspect the current workspace state, then "
+            "dispatch the phase so the implementor continues from verified "
+            "work rather than repeating it."
+        )
+    )
+    _validate_launch_request(request)
+    atomic_write_json(request_path, request)
+
+
 def _append_rewind_instructions(
     launch: Mapping[str, str],
     from_phase_id: str,
@@ -1656,6 +1899,21 @@ def _archive_phase_result(state: Mapping[str, Any], result: Mapping[str, Any]) -
     )
     atomic_write_json(archive_path, result)
     return archive_path
+
+
+def _active_result_is_valid(state: Mapping[str, Any]) -> bool:
+    path = Path(str(state.get("activeResultPath") or ""))
+    if not path.is_file():
+        return False
+    try:
+        result = _load_object(path, "active phase result")
+        _validate_result(result, require_completed_at=True)
+        return (
+            result["roadmapId"] == state["roadmapId"]
+            and result["phaseId"] == state["activePhaseId"]
+        )
+    except RunnerError:
+        return False
 
 
 def _is_retryable_rework_failure(state: Mapping[str, Any]) -> bool:
@@ -2375,10 +2633,17 @@ def _load_state(path: Path) -> dict[str, Any]:
         "createdAt",
         "updatedAt",
     }
-    if set(state) != required:
+    # runId arrived after schema 1.0 shipped, so state files written before
+    # it existed stay loadable; the resume command backfills it.
+    if not required.issubset(state.keys()) or set(state) - required - {"runId"}:
         raise RunnerError("orchestration state fields are invalid")
     if state.get("schemaVersion") != SCHEMA_VERSION:
         raise RunnerError("orchestration state schemaVersion must be '1.0'")
+    run_id = state.get("runId")
+    if run_id is not None and (
+        not isinstance(run_id, str) or not run_id.strip()
+    ):
+        raise RunnerError("orchestration state runId must be a nonempty string or null")
     for key in (
         "roadmapId",
         "manifestPath",
@@ -2609,6 +2874,7 @@ def _state_response(
         "statePath": str(state_path),
         "reused": reused,
         "roadmapId": state["roadmapId"],
+        "runId": state.get("runId"),
         "activePhaseId": state["activePhaseId"],
         "phaseState": state["phaseState"],
         "processId": state["processId"],
@@ -2679,6 +2945,13 @@ def _safe_name(value: str) -> str:
         for character in value
     )
     return "-".join(part for part in converted.split("-") if part) or "roadmap"
+
+
+def _run_id_from_directory(directory_name: str, roadmap_prefix: str) -> str | None:
+    coordinated_prefix = f"{roadmap_prefix}-coordinated-"
+    if directory_name.startswith(coordinated_prefix):
+        return directory_name[len(coordinated_prefix):]
+    return None
 
 
 def _is_phase_id(value: str) -> bool:
@@ -2779,6 +3052,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     rebind.add_argument("--state", required=True)
     rebind.add_argument("--process-id", required=True, type=int)
+
+    list_runs = commands.add_parser(
+        "list",
+        help="Enumerate run artifacts recorded against one phase manifest.",
+    )
+    list_runs.add_argument("--manifest", required=True)
+
+    resume = commands.add_parser(
+        "resume",
+        help="Reopen an interrupted coordinated run at the next orchestrator "
+        "decision point after its last passing phase.",
+    )
+    resume.add_argument("--state", required=True)
+    resume.add_argument("--process-id", required=True, type=int)
 
     progress = commands.add_parser(
         "progress",
@@ -2907,6 +3194,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif arguments.command == "rebind":
             value = rebind_attached_orchestration(
+                arguments.state,
+                arguments.process_id,
+            )
+        elif arguments.command == "list":
+            value = list_orchestration_runs(arguments.manifest)
+        elif arguments.command == "resume":
+            value = resume_attached_orchestration(
                 arguments.state,
                 arguments.process_id,
             )

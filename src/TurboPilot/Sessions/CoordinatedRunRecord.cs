@@ -16,6 +16,13 @@ public static class CoordinatedRunStatuses
 	public const string Canceled = "canceled";
 	public const string Failed = "failed";
 
+	/// <summary>
+	/// The runner state this entry pointed at was adopted by a newer
+	/// coordinated run, so this entry is history only and must never be
+	/// resumed, or two sessions would drive one orchestration state file.
+	/// </summary>
+	public const string Superseded = "superseded";
+
 	/// <summary>Returns whether a persisted status belongs to this contract.</summary>
 	/// <param name="status">Status value to validate.</param>
 	/// <returns>True for a recognized coordinated-run status.</returns>
@@ -25,7 +32,8 @@ public static class CoordinatedRunStatuses
 		or RecoveryRequired
 		or Completed
 		or Canceled
-		or Failed;
+		or Failed
+		or Superseded;
 }
 
 /// <summary>

@@ -142,6 +142,7 @@ public sealed class SessionRecord
 		CoordinatedRunStatuses.RecoveryRequired => "Recovery",
 		CoordinatedRunStatuses.Failed => "Failed",
 		CoordinatedRunStatuses.Canceled => "Canceled",
+		CoordinatedRunStatuses.Superseded => "Superseded",
 		_ => run.ActiveRole == "orchestrator" ? "Orchestrating" : "Implementing",
 	};
 }

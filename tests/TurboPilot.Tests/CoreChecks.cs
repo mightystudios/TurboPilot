@@ -50,6 +50,7 @@ internal static class CoreChecks
 		CheckStorage();
 		CheckPhaseManifest();
 		CheckPhaseRunnerState();
+		CheckCoordinatedRunResume();
 		await CheckExternalAssistantMessagesAsync();
 		await CheckTurnInterruptionDeadlineAsync();
 		await CheckQuestionsAsync();
@@ -1871,6 +1872,93 @@ internal static class CoreChecks
 			Path.Combine(runDirectory, "orchestrator-decision.json"),
 			state.DecisionPath,
 			"Resolve the coordinated decision sidecar.");
+	}
+
+	private static void CheckCoordinatedRunResume()
+	{
+		Check.True(CoordinatedRunStatuses.IsValid(CoordinatedRunStatuses.Superseded),
+			"Accept the superseded coordinated-run status.");
+		using var workspace = new TestWorkspace();
+		var options = new ChatSessionOptions { WorkspaceFolder = workspace.Workspace };
+		var record = workspace.Store.Create("supersede-1", options, "");
+		record.CoordinatedRun = new CoordinatedRunRecord
+		{
+			ManifestPath = Path.Combine(workspace.Workspace, "phase-manifest.json"),
+			RoadmapId = "resume-roadmap",
+			StatePath = Path.Combine(workspace.Workspace, "orchestration-state.json"),
+			Profile = options,
+			ProfileCustomizations = new CustomizationLibrary(),
+			Status = CoordinatedRunStatuses.Superseded,
+			ActivePhaseId = "03",
+			ActiveRole = "orchestrator",
+		};
+		workspace.Store.Save(record);
+		var stored = workspace.Store.Load("supersede-1");
+		Check.Equal(CoordinatedRunStatuses.Superseded, stored.CoordinatedRun!.Status,
+			"Persist the superseded coordinated-run status through store validation.");
+		Check.True(stored.DisplayLabel.Contains("[Superseded Phase 03]", StringComparison.Ordinal),
+			"Label a superseded run in the Past Sessions row.");
+
+		// Mirrors the JSON shape the runner's list command prints.
+		var json = """
+			{
+			  "manifestPath": "C:\\work\\phase-manifest.json",
+			  "roadmapId": "resume-roadmap",
+			  "runs": [
+			    {
+			      "statePath": "C:\\work\\.mighty-ai-runs\\resume-roadmap-coordinated-abc\\orchestration-state.json",
+			      "runDirectory": "C:\\work\\.mighty-ai-runs\\resume-roadmap-coordinated-abc",
+			      "runId": "abc",
+			      "roadmapId": "resume-roadmap",
+			      "activePhaseId": "03",
+			      "activeRole": "executor",
+			      "phaseState": "running",
+			      "processId": null,
+			      "processAlive": false,
+			      "cancelRequested": false,
+			      "completedPhases": ["01", "02"],
+			      "lastPassingPhaseId": "02",
+			      "phaseCount": 5,
+			      "progress": { "task": "P03-T01", "message": "Wiring.", "updatedAt": "2026-12-27T01:00:00Z" },
+			      "updatedAt": "2026-12-27T01:00:00Z",
+			      "resumable": true
+			    },
+			    {
+			      "statePath": "C:\\work\\.mighty-ai-runs\\resume-roadmap-coordinated-old\\orchestration-state.json",
+			      "runDirectory": "C:\\work\\.mighty-ai-runs\\resume-roadmap-coordinated-old",
+			      "runId": null,
+			      "roadmapId": "resume-roadmap",
+			      "activePhaseId": "01",
+			      "activeRole": "orchestrator",
+			      "phaseState": "canceled",
+			      "processId": 4242,
+			      "processAlive": false,
+			      "cancelRequested": true,
+			      "completedPhases": [],
+			      "lastPassingPhaseId": null,
+			      "phaseCount": 5,
+			      "progress": { "task": null, "message": "Canceled.", "updatedAt": "2026-12-26T01:00:00Z" },
+			      "updatedAt": "2026-12-26T01:00:00Z",
+			      "resumable": false
+			    }
+			  ]
+			}
+			""";
+		var parsed = JsonSerializer.Deserialize<Orchestration.PhaseRunnerRunListResponse>(
+			json,
+			new JsonSerializerOptions
+			{
+				PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+				PropertyNameCaseInsensitive = true,
+			});
+		Check.Equal(2, parsed!.Runs.Count, "Parse the coordinated run list.");
+		var resumable = parsed.Runs[0];
+		Check.Equal("abc", resumable.RunId, "Read the persisted run identity.");
+		Check.True(resumable.Resumable, "Read the resumable flag.");
+		Check.Equal("02", resumable.LastPassingPhaseId, "Read the last passing phase.");
+		Check.Equal("Wiring.", resumable.Progress.Message, "Read the run progress.");
+		Check.True(!parsed.Runs[1].Resumable, "Read a finished run as not resumable.");
+		Check.True(parsed.Runs[1].RunId is null, "Tolerate a missing run identity.");
 	}
 
 	private static async Task CheckQuestionsAsync()

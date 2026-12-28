@@ -119,6 +119,26 @@ A suspended run binds its durable state to the new application process:
 python "$env:TURBOPILOT_SESSION_TOOLS\src\TurboPilotPhaseRunner\phase-runner.py" rebind --state "C:\path\orchestration-state.json" --process-id 5678
 ```
 
+Run artifacts recorded against a manifest are enumerated before a new
+coordinated run begins:
+
+```powershell
+python "$env:TURBOPILOT_SESSION_TOOLS\src\TurboPilotPhaseRunner\phase-runner.py" list --manifest "C:\work\plans\phase-manifest.json"
+```
+
+Each entry reports its phase position, progress, liveness, and a `resumable`
+flag. A run whose process died without finishing is reopened at the
+orchestrator decision point that follows its last passing phase:
+
+```powershell
+python "$env:TURBOPILOT_SESSION_TOOLS\src\TurboPilotPhaseRunner\phase-runner.py" resume --state "C:\work\plans\.mighty-ai-runs\roadmap-id-coordinated-run-id\orchestration-state.json" --process-id 5678
+```
+
+`resume` refuses live or finished runs, promotes a replacement left pending by
+the crash, journals any decision recorded by the dead context, and creates a
+fresh orchestrator launch (review when a submitted result is already stored,
+otherwise dispatch of the next undelivered phase).
+
 ### External orchestrator
 
 Start the first phase once:

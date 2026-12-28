@@ -9,6 +9,7 @@ internal sealed record PhaseRunnerResponse
 	public string StatePath { get; init; } = "";
 	public bool Reused { get; init; }
 	public string RoadmapId { get; init; } = "";
+	public string? RunId { get; init; }
 	public string ActivePhaseId { get; init; } = "";
 	public string PhaseState { get; init; } = "";
 	public int? ProcessId { get; init; }
@@ -28,6 +29,38 @@ internal sealed record PhaseRunnerProgress
 	public string? Task { get; init; }
 	public string Message { get; init; } = "";
 	public DateTimeOffset UpdatedAt { get; init; }
+}
+
+/// <summary>
+/// One run directory recorded against a phase manifest, as reported by the
+/// runner's list command. Resumable means no live TurboPilot owns it, the
+/// run was not canceled, and its roadmap has not finished.
+/// </summary>
+internal sealed record PhaseRunnerRunSummary
+{
+	public string StatePath { get; init; } = "";
+	public string RunDirectory { get; init; } = "";
+	public string? RunId { get; init; }
+	public string RoadmapId { get; init; } = "";
+	public string ActivePhaseId { get; init; } = "";
+	public string ActiveRole { get; init; } = "";
+	public string PhaseState { get; init; } = "";
+	public int? ProcessId { get; init; }
+	public bool ProcessAlive { get; init; }
+	public bool CancelRequested { get; init; }
+	public IReadOnlyList<string> CompletedPhases { get; init; } = [];
+	public string? LastPassingPhaseId { get; init; }
+	public int PhaseCount { get; init; }
+	public PhaseRunnerProgress Progress { get; init; } = new();
+	public DateTimeOffset UpdatedAt { get; init; }
+	public bool Resumable { get; init; }
+}
+
+internal sealed record PhaseRunnerRunListResponse
+{
+	public string ManifestPath { get; init; } = "";
+	public string RoadmapId { get; init; } = "";
+	public IReadOnlyList<PhaseRunnerRunSummary> Runs { get; init; } = [];
 }
 
 internal sealed record PhaseSuiteValidationResponse
@@ -93,6 +126,30 @@ internal sealed class PhaseRunnerClient
 		RunAsync(
 			[
 				"rebind",
+				"--state", Path.GetFullPath(statePath),
+				"--process-id", Environment.ProcessId.ToString(),
+			],
+			cancellationToken);
+
+	internal Task<PhaseRunnerRunListResponse> ListRunsAsync(
+		string manifestPath,
+		CancellationToken cancellationToken = default) =>
+		RunJsonAsync<PhaseRunnerRunListResponse>(
+			["list", "--manifest", Path.GetFullPath(manifestPath)],
+			cancellationToken);
+
+	/// <summary>
+	/// Reopens an interrupted coordinated run in the current process. The
+	/// runner rolls the active phase to the successor of the last passing
+	/// phase (or its pending review) and creates a fresh orchestrator
+	/// launch request for it.
+	/// </summary>
+	internal Task<PhaseRunnerResponse> ResumeAsync(
+		string statePath,
+		CancellationToken cancellationToken = default) =>
+		RunJsonAsync<PhaseRunnerResponse>(
+			[
+				"resume",
 				"--state", Path.GetFullPath(statePath),
 				"--process-id", Environment.ProcessId.ToString(),
 			],
@@ -219,9 +276,15 @@ internal sealed class PhaseRunnerClient
 		return request.RootElement.GetProperty("mode").GetString();
 	}
 
-	private async Task<PhaseRunnerResponse> RunAsync(
+	private Task<PhaseRunnerResponse> RunAsync(
+		IReadOnlyList<string> arguments,
+		CancellationToken cancellationToken) =>
+		RunJsonAsync<PhaseRunnerResponse>(arguments, cancellationToken);
+
+	private async Task<T> RunJsonAsync<T>(
 		IReadOnlyList<string> arguments,
 		CancellationToken cancellationToken)
+		where T : class
 	{
 		var result = await RunProcessAsync(_runnerPath, arguments, cancellationToken);
 		if (result.ExitCode != 0)
@@ -235,7 +298,7 @@ internal sealed class PhaseRunnerClient
 		}
 		try
 		{
-			return JsonSerializer.Deserialize<PhaseRunnerResponse>(result.Output, JsonOptions)
+			return JsonSerializer.Deserialize<T>(result.Output, JsonOptions)
 				?? throw new InvalidDataException("The phase runner returned no response.");
 		}
 		catch (JsonException ex)

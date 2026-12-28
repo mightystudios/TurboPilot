@@ -82,7 +82,9 @@ public partial class PastSessionsDialog : TurbolandFloatingDialog
 		var selected = picked.Count == 1 ? picked[0] : null;
 		var deletable = Deletable();
 		var resumable = selected?.CoordinatedRun?.Status is not (
-			CoordinatedRunStatuses.Completed or CoordinatedRunStatuses.Canceled);
+			CoordinatedRunStatuses.Completed
+			or CoordinatedRunStatuses.Canceled
+			or CoordinatedRunStatuses.Superseded);
 
 		buttonView.IsEnabled = selected is not null && !IsCurrent(selected);
 		buttonResume.IsEnabled = selected is not null && !IsCurrent(selected) && resumable;

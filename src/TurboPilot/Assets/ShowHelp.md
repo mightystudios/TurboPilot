@@ -255,6 +255,16 @@ Choose **Session > Pause Coordinated Run** before changing sessions or context.
 If a run was interrupted during active work, resume reconciles its recorded
 progress with current workspace changes before continuing.
 
+If TurboPilot itself was interrupted by a crash or power loss, beginning a
+coordinated run on the same manifest finds the surviving run artifacts and
+asks whether to **Continue Run** or **Start Fresh**. Continue reopens a fresh
+orchestrator context at the decision point after the last passing phase: a
+submitted result is reopened for review, and a phase that was still working is
+redispatched with instructions to inspect the partial work already in the
+workspace. The earlier history entry becomes **Superseded** so only one
+session drives the run. Start fresh leaves the old artifacts untouched and
+begins a new run from the first phase.
+
 ## Storage and privacy
 
 TurboPilot stores application data under `%LOCALAPPDATA%\TurboPilot`:

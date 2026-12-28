@@ -1,0 +1,32 @@
+<ctl:TurbolandFloatingDialog x:Class="TurboPilot.Dialogs.ResumeRunDialog"
+					xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+					xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+					xmlns:ctl="clr-namespace:TurbolandTheme.Wpf.Controls;assembly=TurbolandTheme.Wpf"
+					Title="Resume Coordinated Run">
+
+	<!-- A run was interrupted. The question has three honest answers:
+	     continue where the roadmap left off, begin again from scratch, or
+	     decide nothing and back out. The floating dialog contributes the
+	     chrome, the drag behavior, the hard shadow and true OS modality. -->
+
+	<StackPanel>
+		<TextBlock x:Name="Message" TextWrapping="Wrap"
+					MinWidth="320" MaxWidth="520"
+					Margin="0,0,0,18"/>
+
+		<!-- Continue is the default, so Enter resumes. Cancel is the
+		     cancel button, so Escape and the frame's close box both back
+		     out without touching either run. -->
+		<StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+			<Button x:Name="buttonContinue" Content="Continue Run" IsDefault="True"
+					Click="OnContinue"
+					Margin="{DynamicResource Turboland.Size.ButtonStripMargin}"/>
+			<Button x:Name="buttonFresh" Content="Start Fresh"
+					Click="OnFresh"
+					Margin="{DynamicResource Turboland.Size.ButtonStripMargin}"/>
+			<Button x:Name="buttonCancel" Content="Cancel" IsCancel="True"
+					Click="OnCancel"
+					Margin="{DynamicResource Turboland.Size.ButtonStripMargin}"/>
+		</StackPanel>
+	</StackPanel>
+</ctl:TurbolandFloatingDialog>

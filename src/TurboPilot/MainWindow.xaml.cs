@@ -1468,6 +1468,28 @@ public partial class MainWindow : TurbolandWindow
 		}
 		try
 		{
+			var resumableRuns = (await _phaseRunner.ListRunsAsync(manifest.Path))
+				.Runs
+				.Where(run => run.Resumable)
+				.ToList();
+			if (resumableRuns.Count > 0)
+			{
+				var choice = ResumeRunDialog.Ask(
+					this,
+					DescribeResumableRun(resumableRuns[0]));
+				if (choice == ResumeRunChoice.Cancel)
+					return;
+				if (choice == ResumeRunChoice.Continue)
+				{
+					await ContinueCoordinatedRunAsync(
+						record,
+						sessionId,
+						chat.RequestedOptions,
+						manifest,
+						resumableRuns[0]);
+					return;
+				}
+			}
 			await BeginCoordinatedRunAsync(record, sessionId, chat.RequestedOptions, manifest);
 		}
 		catch (Exception ex)
@@ -1475,6 +1497,24 @@ public partial class MainWindow : TurbolandWindow
 			AppendOutput(
 				$"\r\n[error] Cannot begin the coordinated run: {ex.Message}\r\n\r\n");
 		}
+	}
+
+	private static string DescribeResumableRun(PhaseRunnerRunSummary run)
+	{
+		var passing = string.IsNullOrWhiteSpace(run.LastPassingPhaseId)
+			? "No phase has passed review yet."
+			: $"Last passing phase: {run.LastPassingPhaseId}.";
+		return "An interrupted coordinated run was found for this roadmap.\r\n\r\n"
+			+ $"Roadmap {run.RoadmapId}\r\n"
+			+ $"Stopped at phase {run.ActivePhaseId} of {run.PhaseCount} "
+			+ $"({run.PhaseState}, last updated {run.UpdatedAt.ToLocalTime():g}).\r\n"
+			+ passing + "\r\n"
+			+ (string.IsNullOrWhiteSpace(run.Progress.Message)
+				? ""
+				: $"Last progress: {run.Progress.Message}\r\n")
+			+ "\r\nContinue resumes with a fresh orchestrator context at the "
+			+ "next undelivered phase. Start fresh begins a new run from the "
+			+ "first phase.";
 	}
 
 	private async Task BeginCoordinatedRunAsync(
@@ -1492,6 +1532,49 @@ public partial class MainWindow : TurbolandWindow
 			manifest.Path,
 			sessionId,
 			cancellation.Token);
+		await LaunchCoordinatedRunAsync(
+			record, sessionId, profile, manifest, runnerState);
+	}
+
+	/// <summary>
+	/// Adopts a run whose artifacts survived an interruption. The runner
+	/// reopens the orchestrator at the decision point after the last
+	/// passing phase; the entry that owned the state file becomes history
+	/// so only this session drives it.
+	/// </summary>
+	private async Task ContinueCoordinatedRunAsync(
+		SessionRecord record,
+		string sessionId,
+		ChatSessionOptions profile,
+		ValidatedPhaseManifest manifest,
+		PhaseRunnerRunSummary previous)
+	{
+		ValidateCoordinatedCustomizations(profile.Customizations);
+		using var cancellation = new CancellationTokenSource();
+		await _phaseRunner.ValidateSuiteAsync(
+			manifest.MasterDocument,
+			cancellation.Token);
+		var runnerState = await _phaseRunner.ResumeAsync(
+			previous.StatePath,
+			cancellation.Token);
+		SupersedePreviousRunRecords(previous.StatePath);
+		if (await LaunchCoordinatedRunAsync(
+			record, sessionId, profile, manifest, runnerState))
+		{
+			_chat?.AddNotice(NoticeFormatter.Status(
+				"resumed",
+				$"Coordinated run {runnerState.RoadmapId} resumed with a fresh "
+				+ $"orchestrator context at Phase {runnerState.ActivePhaseId}."));
+		}
+	}
+
+	private async Task<bool> LaunchCoordinatedRunAsync(
+		SessionRecord record,
+		string sessionId,
+		ChatSessionOptions profile,
+		ValidatedPhaseManifest manifest,
+		PhaseRunnerResponse runnerState)
+	{
 		var launch = SessionLaunchRequestLoader.Load(
 			runnerState.ActiveRequestPath,
 			_ => profile.Customizations.Clone());
@@ -1536,11 +1619,38 @@ public partial class MainWindow : TurbolandWindow
 			_sessionStore.Save(record);
 			ReleaseCoordinatedInfrastructure();
 			SetSessionActive(_chat is not null);
-			return;
+			return false;
 		}
 		StartSessionControlMonitor();
 		_coordinatedRun!.MarkRunning(runnerState);
 		SetSessionActive(true);
+		return true;
+	}
+
+	/// <summary>
+	/// Marks saved entries that still point at a state file this session
+	/// has just adopted. One orchestration state may have only one driver,
+	/// so the earlier owner becomes history and can no longer be resumed.
+	/// </summary>
+	private void SupersedePreviousRunRecords(string statePath)
+	{
+		foreach (var candidate in _sessionStore.List(out _))
+		{
+			if (candidate.CoordinatedRun is { } run
+				&& string.Equals(
+					run.StatePath,
+					statePath,
+					StringComparison.OrdinalIgnoreCase)
+				&& run.Status is not (
+					CoordinatedRunStatuses.Completed
+					or CoordinatedRunStatuses.Canceled
+					or CoordinatedRunStatuses.Superseded))
+			{
+				run.Status = CoordinatedRunStatuses.Superseded;
+				run.Checkpoint = "Adopted by a newer coordinated run of this roadmap.";
+				_sessionStore.Save(candidate);
+			}
+		}
 	}
 
 	private void ConfigureCoordinatedRun(SessionRecord record)
@@ -1552,6 +1662,7 @@ public partial class MainWindow : TurbolandWindow
 			{
 				CoordinatedRunStatuses.Canceled => "Coordinated run canceled..",
 				CoordinatedRunStatuses.Completed => "Roadmap complete..",
+				CoordinatedRunStatuses.Superseded => "Run adopted elsewhere..",
 				_ => savedRun.ActiveRole == "orchestrator"
 					? $"Reviewing Phase {savedRun.ActivePhaseId}.."
 					: $"Implementing Phase {savedRun.ActivePhaseId}..",
@@ -2676,7 +2787,9 @@ public partial class MainWindow : TurbolandWindow
 	{
 		var run = record.CoordinatedRun
 			?? throw new InvalidOperationException("The selected session is not a coordinated run.");
-		if (run.Status is CoordinatedRunStatuses.Completed or CoordinatedRunStatuses.Canceled)
+		if (run.Status is CoordinatedRunStatuses.Completed
+			or CoordinatedRunStatuses.Canceled
+			or CoordinatedRunStatuses.Superseded)
 			throw new InvalidOperationException("The coordinated run is already finished.");
 
 		var profile = RestoreStoredOptions(record, run.Profile, Settings.Load());
@@ -3081,7 +3194,10 @@ public partial class MainWindow : TurbolandWindow
 		ChatService chat)
 	{
 		var coordinated = _coordinatedRun is not null || chat.Record?.CoordinatedRun is { } savedRun
-			&& savedRun.Status is not (CoordinatedRunStatuses.Completed or CoordinatedRunStatuses.Canceled);
+			&& savedRun.Status is not (
+				CoordinatedRunStatuses.Completed
+				or CoordinatedRunStatuses.Canceled
+				or CoordinatedRunStatuses.Superseded);
 		if (coordinated
 			&& command.Name is "/compact" or "/reset" or "/session" or "/phase-run" or "/past")
 		{

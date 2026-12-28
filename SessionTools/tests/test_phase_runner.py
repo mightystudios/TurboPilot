@@ -27,8 +27,10 @@ from mighty_ai_tools.phase_runner import (
     continue_phase,
     enter_review,
     inspect_orchestration,
+    list_orchestration_runs,
     record_coordinated_decision,
     rebind_attached_orchestration,
+    resume_attached_orchestration,
     rewind_phase,
     rework_phase,
     start_orchestration,
@@ -1165,6 +1167,253 @@ class PhaseRunnerTests(unittest.TestCase):
         self.assertEqual(advanced["phaseState"], "starting")
         self.assertEqual(advanced["processId"], 8765)
         launch.assert_called_once()
+
+
+class CoordinatedRunResumeTests(unittest.TestCase):
+    DEAD_PID = 999_999
+    NEW_PID = 5555
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.manifest = write_manifest(self.root)
+        self.executable = self.root / "TurboPilot.exe"
+        self.executable.write_bytes(b"test")
+        write_capabilities(self.root)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def attach_dead(self, run_id: str = "history-session") -> dict[str, object]:
+        return attach_orchestration(
+            self.manifest,
+            self.executable,
+            self.DEAD_PID,
+            run_id,
+        )
+
+    def crash_state(
+        self,
+        state_path: str,
+        **updates: object,
+    ) -> dict[str, object]:
+        state = json.loads(Path(state_path).read_text(encoding="ascii"))
+        state.update(updates)
+        write_json(Path(state_path), state)
+        return state
+
+    def complete(self, response: dict[str, object], phase_id: str = "01") -> Path:
+        candidate = self.root / f"candidate-{phase_id}.json"
+        write_json(candidate, candidate_result(phase_id))
+        return complete_phase(response["statePath"], candidate)
+
+    def resume_dead(self, state_path: str) -> dict[str, object]:
+        return resume_attached_orchestration(
+            state_path,
+            self.NEW_PID,
+            process_checker=lambda process_id: False,
+        )
+
+    def test_list_reports_dead_attached_run_as_resumable(self) -> None:
+        response = self.attach_dead()
+        listing = list_orchestration_runs(self.manifest)
+        self.assertEqual(listing["roadmapId"], "runner-roadmap")
+        self.assertEqual(len(listing["runs"]), 1)
+        run = listing["runs"][0]
+        self.assertEqual(run["runId"], "history-session")
+        self.assertEqual(run["statePath"], response["statePath"])
+        self.assertEqual(run["phaseCount"], 2)
+        self.assertEqual(run["activeRole"], "orchestrator")
+        self.assertIsNone(run["lastPassingPhaseId"])
+        self.assertFalse(run["processAlive"])
+        self.assertTrue(run["resumable"])
+
+    def test_list_excludes_live_canceled_and_closed_runs(self) -> None:
+        attach_orchestration(
+            self.manifest,
+            self.executable,
+            os.getpid(),
+            "live-run",
+        )
+        runs = list_orchestration_runs(self.manifest)["runs"]
+        live = next(run for run in runs if run["runId"] == "live-run")
+        self.assertTrue(live["processAlive"])
+        self.assertFalse(live["resumable"])
+
+        dead = self.attach_dead("dead-run")
+        cancel_orchestration(dead["statePath"])
+        runs = list_orchestration_runs(self.manifest)["runs"]
+        canceled = next(run for run in runs if run["runId"] == "dead-run")
+        self.assertEqual(canceled["phaseState"], "canceled")
+        self.assertFalse(canceled["resumable"])
+
+    def test_list_skips_corrupt_and_foreign_directories(self) -> None:
+        self.attach_dead()
+        write_json(
+            self.root
+            / ".mighty-ai-runs"
+            / "runner-roadmap-corrupt"
+            / "orchestration-state.json",
+            {"not": "state"},
+        )
+        write_json(
+            self.root / ".mighty-ai-runs" / "unrelated" / "orchestration-state.json",
+            {"not": "state"},
+        )
+        listing = list_orchestration_runs(self.manifest)
+        self.assertEqual(len(listing["runs"]), 1)
+        self.assertEqual(listing["runs"][0]["runId"], "history-session")
+
+    def test_list_reports_last_passing_phase(self) -> None:
+        response = self.attach_dead()
+        self.complete(response)
+        run = list_orchestration_runs(self.manifest)["runs"][0]
+        self.assertIsNone(run["lastPassingPhaseId"])
+        self.crash_state(response["statePath"], completedPhases=["01"])
+        run = list_orchestration_runs(self.manifest)["runs"][0]
+        self.assertEqual(run["lastPassingPhaseId"], "01")
+
+    def test_resume_reopens_orchestrator_at_interrupted_phase(self) -> None:
+        response = self.attach_dead()
+        self.crash_state(response["statePath"], phaseState="running")
+        resumed = self.resume_dead(response["statePath"])
+        state = state_from(resumed)
+        request = json.loads(
+            Path(state["activeRequestPath"]).read_text(encoding="ascii")
+        )
+        self.assertEqual(resumed["activeRole"], "orchestrator")
+        self.assertEqual(resumed["phaseState"], "starting")
+        self.assertEqual(state["activePhaseId"], "01")
+        self.assertEqual(state["processId"], self.NEW_PID)
+        self.assertEqual(request["mode"], "phase-orchestrator.agent")
+        self.assertIn(
+            "resumed after an unexpected interruption",
+            request["initialPrompt"].lower(),
+        )
+        self.assertIn(
+            "Phase 01 may hold partial uncommitted work",
+            request["initialPrompt"],
+        )
+        self.assertFalse(Path(state["controlPath"]).exists())
+
+    def test_resume_starts_successor_after_last_passing_phase(self) -> None:
+        response = self.attach_dead()
+        self.complete(response)
+        # Simulate the crash landing after the advance bookkeeping, with
+        # Phase 02 active and no result of its own.
+        self.crash_state(
+            response["statePath"],
+            completedPhases=["01"],
+            activePhaseId="02",
+            phaseState="running",
+        )
+        resumed = self.resume_dead(response["statePath"])
+        state = state_from(resumed)
+        request = json.loads(
+            Path(state["activeRequestPath"]).read_text(encoding="ascii")
+        )
+        self.assertEqual(state["activePhaseId"], "02")
+        self.assertEqual(resumed["phaseState"], "starting")
+        self.assertIn("completed and passing so far: 01", request["initialPrompt"])
+        self.assertIn("Phase 02 may hold partial uncommitted work", request["initialPrompt"])
+
+    def test_resume_reopens_review_for_completed_unadvanced_phase(self) -> None:
+        response = self.attach_dead()
+        self.complete(response)
+        resumed = self.resume_dead(response["statePath"])
+        state = state_from(resumed)
+        request = json.loads(
+            Path(state["activeRequestPath"]).read_text(encoding="ascii")
+        )
+        self.assertEqual(resumed["phaseState"], "completed")
+        self.assertEqual(state["activePhaseId"], "01")
+        self.assertEqual(request["mode"], "phase-orchestrator.agent")
+        self.assertIn(
+            str(Path(state["runDirectory"]) / "results" / "phase-01.json"),
+            request["attachments"],
+        )
+        self.assertIn("awaiting review", request["initialPrompt"])
+
+    def test_resume_ignores_invalid_result_and_reuses_phase_point(self) -> None:
+        response = self.attach_dead()
+        result_path = Path(str(state_from(response)["activeResultPath"]))
+        write_json(result_path, {"summary": "truncated by the crash"})
+        self.crash_state(response["statePath"], phaseState="completed")
+        resumed = self.resume_dead(response["statePath"])
+        state = state_from(resumed)
+        request = json.loads(
+            Path(state["activeRequestPath"]).read_text(encoding="ascii")
+        )
+        self.assertEqual(resumed["phaseState"], "starting")
+        self.assertIn(
+            "Phase 01 may hold partial uncommitted work",
+            request["initialPrompt"],
+        )
+
+    def test_resume_rejects_live_and_finished_runs(self) -> None:
+        live = attach_orchestration(
+            self.manifest,
+            self.executable,
+            os.getpid(),
+            "live-run",
+        )
+        with self.assertRaisesRegex(RunnerError, "live TurboPilot process"):
+            resume_attached_orchestration(live["statePath"], self.NEW_PID)
+
+        dead = self.attach_dead("dead-run")
+        cancel_orchestration(dead["statePath"])
+        with self.assertRaisesRegex(RunnerError, "finished coordinated run"):
+            self.resume_dead(dead["statePath"])
+
+    def test_resume_promotes_pending_replacement(self) -> None:
+        response = attach_orchestration(
+            self.manifest,
+            self.executable,
+            os.getpid(),
+            "live-run",
+        )
+        record_coordinated_decision(response["statePath"], "dispatch")
+        apply_coordinated_decision(response["statePath"], timeout=0)
+        crashed = self.crash_state(
+            response["statePath"],
+            processId=self.DEAD_PID,
+        )
+        self.assertEqual(crashed["phaseState"], "replacing")
+        resumed = self.resume_dead(response["statePath"])
+        state = state_from(resumed)
+        self.assertIsNone(state["pendingReplacement"])
+        self.assertEqual(state["activePhaseId"], "01")
+        self.assertEqual(resumed["phaseState"], "starting")
+        self.assertEqual(resumed["activeRole"], "orchestrator")
+
+    def test_resume_archives_stale_decision(self) -> None:
+        response = self.attach_dead()
+        decision = record_coordinated_decision(response["statePath"], "dispatch")
+        resumed = self.resume_dead(response["statePath"])
+        self.assertFalse(Path(decision["decisionPath"]).exists())
+        journal_path = (
+            Path(str(resumed["statePath"])).parent / "orchestrator-decisions.json"
+        )
+        journal = json.loads(journal_path.read_text(encoding="ascii"))
+        self.assertEqual([item["action"] for item in journal], ["dispatch"])
+
+    def test_resume_backfills_run_id_for_legacy_state(self) -> None:
+        response = self.attach_dead()
+        state = json.loads(
+            Path(response["statePath"]).read_text(encoding="ascii")
+        )
+        del state["runId"]
+        write_json(Path(response["statePath"]), state)
+
+        listing = list_orchestration_runs(self.manifest)
+        self.assertEqual(listing["runs"][0]["runId"], "history-session")
+
+        resumed = self.resume_dead(response["statePath"])
+        self.assertEqual(resumed["runId"], "history-session")
+        persisted = json.loads(
+            Path(response["statePath"]).read_text(encoding="ascii")
+        )
+        self.assertEqual(persisted["runId"], "history-session")
 
 
 if __name__ == "__main__":
